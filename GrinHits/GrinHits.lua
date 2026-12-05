@@ -223,7 +223,9 @@ local function samplePosition(plate,position)
 end
 local function anchorOffsets(group,portrait)
     local shift=GrinHitsCharDB.unitOffsets[group]
-    return shift.x,shift.y+(portrait and clusterDrop or GrinHitsCharDB.plateOffset)
+    local baseY=portrait and clusterDrop or GrinHitsCharDB.plateOffset
+    if group=='enemy' then baseY=baseY-18 end  -- Leave room below the default cast bar.
+    return shift.x,shift.y+baseY
 end
 local function limitOffset(value)
     return math.max(-150,math.min(150,math.floor((tonumber(value) or 0)+.5)))
@@ -905,6 +907,13 @@ local function groundPulse(school)
     return field.window or false
 end
 local function addCandidate(match,hit)
+    -- A readable hit of a different school cannot explain this direct spell.
+    -- Keep unknown schools ambiguous and keep weapon swings school-agnostic.
+    local school=hit.school
+    if match.expectedSchool and hit.kind=='hit' and type(school)=='number' and school>=1 and school<=127
+        and not H.SchoolMatches(match.expectedSchool,school) then
+        return
+    end
     match.count=match.count+1
     if match.count>(match.limit or 1) then return end
     if match.count>1 then
@@ -949,7 +958,7 @@ local function recordImpact(unit,kind,amount,crit,school,plate,match)
         addCandidate(match,latestHit)
     end
 end
-local function recordAction(plate,source,projectileWindow,rangedAuto,castID)
+local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expectedSchool)
     local now=GetTime()
     local pulse=groundField and groundField.window
     local token=pulse and plateUnit(plate)
@@ -964,6 +973,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID)
     -- In groups, require the client to identify both as ranged auto-attacks.
     if previous and previous.plate==plate and previous.at==now and previous.source~=source
         and previous.source~='paired' and (solo or (previous.rangedAuto and rangedAuto)) then
+        previous.expectedSchool=nil
         previous.source='paired'
         previous.expires=math.max(previous.expires,now+window)
         return
@@ -976,6 +986,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID)
         local ids=previous.castIDs or {[previous.castID]=true}
         if ids[castID] then return end
         previous.castIDs=ids
+        if previous.expectedSchool~=expectedSchool then previous.expectedSchool=nil end
         previous.combo=true
         ids[castID]=true
         -- On a shared target a burst of multiple impacts remains ambiguous.
@@ -991,7 +1002,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID)
     -- hit before replacing its pending record, even if its timer has not run.
     if solo and previous and previous.count>0 then confirmCandidate(previous) end
     local match={count=0,plate=plate,token=plateUnit(plate),position=samplePosition(plate),
-        expires=now+window,at=now,source=source,rangedAuto=rangedAuto,castID=castID}
+        expires=now+window,at=now,source=source,rangedAuto=rangedAuto,castID=castID,expectedSchool=expectedSchool}
     if previous and previous.count==0 then match.blockedUntil=previous.expires end
     pending=match
     if latestHit and not latestHit.used and latestHit.plate==plate and now-latestHit.at<=matchWindow then
@@ -1083,7 +1094,7 @@ local function personalAction(event,unitOrDuration,a,b,c)
         local spell,id=cast.spell,cast.id
         if (ground or not periodic:Bind(plate,spell,id)) and (not ground or directAreaSchool(spell)) then
             local rangedAuto=C_Spell.IsRangedAutoAttackSpell and H.Plain(C_Spell.IsRangedAutoAttackSpell(spell))
-            recordAction(plate,'cast',soloProjectileWindow,rangedAuto,id)
+            recordAction(plate,'cast',soloProjectileWindow,rangedAuto,id,not rangedAuto and H.directSpellSchools[spell])
         end
     end
 end

@@ -1,6 +1,12 @@
 # GrinSplats changelog
 
-## 0.6.19 beta
+## 0.6.19-beta.6
+
+Enemy hitsplats now sit 18 UI units lower to leave room for the default nameplate cast bar. Custom position offsets still apply.
+
+The experimental personal damage filter now checks the damage school of known direct spells when the client exposes it. This fixes cases where a simultaneous proc, such as Touch of the Grave, hid a Frostbolt or Ice Lance hitsplat. Overlapping attacks of the same school can still be ambiguous.
+
+## 0.6.19-beta.5
 
 Choose Thin, Medium or Thick critical outlines independently for damage and healing. Thin is the default. Existing settings and shared profiles retain their selected widths.
 

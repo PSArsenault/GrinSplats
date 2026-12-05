@@ -68,7 +68,7 @@ def targeted_periodic(card, cards):
 
 
 def generate_combat(source):
-    periodic, areas = defaultdict(set), defaultdict(set)
+    periodic, areas, direct_schools = defaultdict(set), defaultdict(set), defaultdict(set)
     for directory in sorted(path for path in source.iterdir() if path.is_dir()):
         cards = class_cards(directory.glob("*.txt"))
         families = defaultdict(list)
@@ -79,6 +79,8 @@ def generate_combat(source):
         family_id = {spell: min(ids) for ids in families.values() if len(ids)>1 for spell in ids}
         for spell, card in cards.items():
             element = school(card)
+            if element and any(row.lstrip().startswith(('E_SCHOOL_DAMAGE ', 'E_HEALTH_LEECH ')) and 'target=[6,0]' in row for row in DIRECT.findall(card)):
+                direct_schools[element].add(spell)
             if element and any(area_effect(line) for line in DIRECT.findall(card)):
                 areas[element].add(spell)
             rule = targeted_periodic(card, cards)
@@ -100,6 +102,11 @@ def generate_combat(source):
         flags = ",".join(str(flag).lower() for flag in (direct, channel, owned))
         members = ",".join(map(str,sorted(ids)))
         lines.append(f"periodic({element},{period:g},{duration:g},{flags},{family or 'nil'},{{{members}}})")
+    lines += ["H.directSpellSchools={}", "local function direct(school,ids)",
+              "    for _,id in ipairs(ids) do H.directSpellSchools[id]=school end", "end"]
+    for element, ids in sorted(direct_schools.items()):
+        members = ",".join(map(str, sorted(ids)))
+        lines.append(f"direct({element},{{{members}}})")
     for element, ids in sorted(areas.items()):
         members = ",".join(map(str,sorted(ids)))
         lines.append(f"area({element},{{{members}}})")

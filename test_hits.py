@@ -168,7 +168,7 @@ H.SetCritSize(false,1.5); assert(frames[8].scale==1)
 for i=1,4 do dispatch(frames[1],'UNIT_COMBAT','target','WOUND','',200+i,1) end
 assert(frames[8].border[1].color[1]==.04) -- reused splat must lose crit trim
 assert(frames[7].anchor[2]==plates.target) -- target lane follows target's plate
-assert(frames[7].anchor[5]==GrinHitsCharDB.plateOffset)
+assert(frames[7].anchor[5]==GrinHitsCharDB.plateOffset-18)
 local saved=plates.target
 plates.target=nil
 local beforeMissing=#fontCalls
@@ -717,7 +717,7 @@ end
 H.SetUnitOffset('enemy','x',19); H.SetUnitOffset('enemy','y',-6)
 H.SetUnitOffset('friendly','x',-22); H.SetUnitOffset('friendly','y',14)
 H.SetUnitOffset('self','x',12); H.SetUnitOffset('self','y',8)
-assert(laneAt(enemy).anchor[4]==19 and laneAt(enemy).anchor[5]==GrinHitsCharDB.plateOffset-6)
+assert(laneAt(enemy).anchor[4]==19 and laneAt(enemy).anchor[5]==GrinHitsCharDB.plateOffset-18-6)
 assert(laneAt(friend).anchor[4]==-22 and laneAt(friend).anchor[5]==GrinHitsCharDB.plateOffset+14)
 assert(laneAt(portrait).anchor[4]==12 and laneAt(portrait).anchor[5]==20+8)
 local steps=1
@@ -1106,7 +1106,7 @@ local function replaySoloFight(castTime,firstFlight,nextSwing,secondFlight,secon
   local anchor=lane.anchor
   assert(anchor[2]==UIParent and anchor[3]=='BOTTOMLEFT')
   assert(anchor[4]==360*.6/(.8*GrinHitsCharDB.scale))
-  assert(anchor[5]==200*.6/(.8*GrinHitsCharDB.scale)+GrinHitsCharDB.plateOffset)
+  assert(anchor[5]==200*.6/(.8*GrinHitsCharDB.scale)+GrinHitsCharDB.plateOffset-18)
   advance(.1); lane.scripts.OnUpdate(lane)
  else
   assert(renderedHits(start)==1 and not lane.scripts.OnUpdate)
@@ -1272,6 +1272,27 @@ do
  assert(renderedHits(before)==2,'Rupture duration should follow the player-owned debuff')
  C_Spell.IsSpellHarmful=originalHarmful
  C_Secrets,C_UnitAuras,canaccesstable=oldSecrets,oldAuras,oldAccess
+end
+-- Bloodfury recording: a Frostbolt and a Shadow proc landed together.
+do
+ local savedHarmful=C_Spell.IsSpellHarmful
+ C_Spell.IsSpellHarmful=function(id) return id==7322 or id==1312002 or savedHarmful(id) end
+ local function hit(school)
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,school)
+  event('UNIT_COMBAT','target','WOUND','',opaque,school)
+ end
+ for _,schools in ipairs({{16,32},{32,16},{16,16}}) do
+  advance(4); local before=#fontCalls; cast('Wolf',7322); advance(1.035)
+  for _,school in ipairs(schools) do hit(school) end
+  advance(.02); assert(renderedHits(before)==(schools[1]==schools[2] and 0 or 1))
+ end
+ advance(4); local before=#fontCalls
+ cast('Wolf',7322)
+ event('UNIT_SPELLCAST_SENT','player','Wolf','lance2',1312002)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','lance2',1312002); advance(.389)
+ hit(16); hit(32); advance(.121); hit(16); advance(.16)
+ assert(renderedHits(before)==2,'Frostbolt and Ice Lance should survive a simultaneous shadow proc')
+ C_Spell.IsSpellHarmful=savedHarmful
 end
 -- Exercise the installed spell data and the normal event handler together.
 -- The two Plague impact times come from the player's 02:25 Durotar recording.
