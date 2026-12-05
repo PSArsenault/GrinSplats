@@ -27,3 +27,9 @@ Regenerated all 21 texture layers from the maintained polygon generators and ori
 Reviewed the packaged runtime from commit `232f787` on December 5, 2026 against the [CurseForge moderation policies](https://support.curseforge.com/support/solutions/articles/9000197279-moderation-policies), revised October 22, 2026. Reviewed the English listing via its public metadata mirror, the existing project avatar and gameplay gallery from the repository, the release notes and all 40 package entries. The seven new fills derive from the project's existing silhouettes. The package contains numeric spell metadata and credits its pinned source. The development fight recorder and local combat logs are excluded. No issue requiring an upload change was identified.
 
 The archive SHA-256 is `c4ca1b50513bb59d1e94d24b5ec1502d46dffad7bf8a5f0ade12b72e05830007`. The extracted addon passed its Lua 5.1 and 5.4 regression suites and periodic spell tests offline.
+
+## Beta publication review for 0.6.19-beta.6
+
+Reviewed runtime commit `27394fb` on December 5, 2026 under the [CurseForge moderation policies](https://support.curseforge.com/support/solutions/articles/9000197279-moderation-policies), revised October 22, 2026. Checked the public listing through its metadata mirror, the release notes and the 40 archive entries. The avatar, gallery and runtime artwork match the reviewed beta. The build includes numeric school metadata from the previously credited pinned source. No moderation issue identified.
+
+Archive SHA-256 is `a705892af4da4fd99dd5128c400f188fa5fea71f4b2cbb0e84540523e7640a71`. The extracted build passed the Lua 5.1 and 5.4 regression suites and periodic spell tests, including replay coverage for the Bloodfury proc overlap.
