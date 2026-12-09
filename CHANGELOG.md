@@ -2,7 +2,7 @@
 
 ## 0.6.19-beta.7
 
-In parties and raids, the experimental personal damage filter can now resume custom hitsplats during the same fight after switching to Blizzard damage numbers. A successful targeted cast with a confirmed nameplate or a player swing on a visible enemy can restore the display. For damage-over-time spells across classes, a fresh, readable debuff on the selected enemy can also restore it when the game identifies you as its caster. Older debuffs and another player’s debuffs do not qualify. If the game withholds the needed information, Blizzard fallback remains available.
+In parties and raids, the experimental personal damage filter can now resume custom hitsplats during the same fight after switching to Blizzard damage numbers. A successful targeted cast with a confirmed nameplate or a player swing on a visible enemy can restore the display. For damage-over-time spells across classes, a fresh, readable debuff on the selected enemy can also restore it when the game identifies you as its caster. Older debuffs and another player's debuffs do not qualify. If the game withholds the needed information, Blizzard fallback remains available.
 
 Fixed the experimental personal damage filter dropping a second solo projectile when two queued spells finish together but their impacts arrive more than 150 ms apart, such as Frostbolt followed by Ice Lance. Each observed impact can now display once within the existing projectile window. A spell with no reported impact still produces no splat.
 
