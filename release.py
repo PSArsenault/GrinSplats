@@ -16,7 +16,13 @@ TOC = "GrinHits.toc"
 GAME_VERSION = "1.60.1"
 
 
+def release_notes():
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    return changelog.split("\n## ", 2)[1].split("\n", 1)[1].strip()
+
+
 def build(ref):
+    release_notes()  # Validate the upload notes before the package passes CI.
     toc = (ADDON / TOC).read_text(encoding="utf-8")
     base = re.search(r"^## Version: (\d+\.\d+\.\d+)$", toc, re.M)[1]
     if ref in ("alpha", "beta"):
@@ -55,8 +61,7 @@ def build(ref):
 
 
 def upload(path, version, channel):
-    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    notes = changelog.split("\n## ", 2)[1].split("\n", 1)[1].strip()
+    notes = release_notes()
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     metadata = {"displayName": f"GrinSplats {version}", "releaseType": channel,
                 "gameVersionNames": [GAME_VERSION], "changelogType": "markdown",
