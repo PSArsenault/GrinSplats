@@ -97,6 +97,16 @@ function Tracker:Attach(plate,spell,rule,start,expires,period,owned)
     C_Timer.After(math.max(0,expires-GetTime())+2*tolerance,expire)
     return dot
 end
+function Tracker:BindRecentOwnedAura(unit,plate,spell,castTime)
+    local rule=timing(spell)
+    if not rule or rule.channel then return end
+    local now=GetTime()
+    local start,expires=ownedAura(unit,spell,now)
+    if not start or start<castTime-tolerance or start>now+tolerance or expires<=now then return end
+    self:Remember(spell)
+    self:Attach(plate,spell,rule,start,expires,rule.period,true)
+    return true
+end
 -- Return true when the application has no direct damage component. A hybrid
 -- (e.g. Immolate) still opens a separate direct-hit window for its first hit.
 function Tracker:Bind(plate,spell,castID)

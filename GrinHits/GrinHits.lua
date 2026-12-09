@@ -752,15 +752,26 @@ local function renderPersonalHit(hit,removed,finalLane)
         return showFinalAtPosition(hit,finalLane)
     end
 end
-local function confirmCandidate(match,removed)
+local function confirmCandidate(match,removed,finish)
     if pending~=match and departing~=match then return end
     if match.count==0 or match.count>(match.limit or 1) then return end
-    if pending==match then pending=nil end
-    if departing==match then departing=nil end
-    local finalLane=renderPersonalHit(match.hit,removed)
-    if match.extraHits then
-        for _,hit in ipairs(match.extraHits) do finalLane=renderPersonalHit(hit,removed,finalLane) end
+    -- Solo casts can finish together while their projectiles land apart. Flush
+    -- observed hits promptly, retaining only the unused confirmed cast slots.
+    local waiting=match.combo and (match.limit or 1)>match.count
+        and not removed and not finish and GetTime()<match.expires
+    if not waiting then
+        if pending==match then pending=nil end
+        if departing==match then departing=nil end
     end
+    local rendered=match.rendered or 0
+    local finalLane
+    if rendered<1 then finalLane=renderPersonalHit(match.hit,removed) end
+    if match.extraHits then
+        for i=math.max(1,rendered),#match.extraHits do
+            finalLane=renderPersonalHit(match.extraHits[i],removed,finalLane)
+        end
+    end
+    match.rendered=match.count
 end
 
 local periodic=H.NewPeriodicTracker(plateUnit,samplePosition,renderPersonalHit)
@@ -919,13 +930,13 @@ local function addCandidate(match,hit)
     if match.count>1 then
         if not match.extraHits then match.extraHits={} end
         table.insert(match.extraHits,hit)
-        return
+    else
+        match.hit=hit
     end
-    match.hit=hit
-    -- Distinct casts finishing together can report separate impacts a few frames apart.
-    -- Count only the observed impacts in this short batch; never synthesize a cast's hit.
+    -- A short settle catches ambiguous same-batch impacts. Confirmed solo
+    -- casts keep their original projectile deadline for later observed hits.
     local settle=match.combo and matchWindow or 0
-    if match.combo then match.expires=math.min(match.expires,hit.at+settle) end
+    if match.combo and (match.limit or 1)==1 then match.expires=math.min(match.expires,hit.at+settle) end
     C_Timer.After(settle,function() confirmCandidate(match) end)
 end
 local function recordImpact(unit,kind,amount,crit,school,plate,match)
@@ -1000,7 +1011,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expe
     if overlaps then pending=nil; return end
     -- The new action is too late to explain the prior impact. Finish that
     -- hit before replacing its pending record, even if its timer has not run.
-    if solo and previous and previous.count>0 then confirmCandidate(previous) end
+    if solo and previous and previous.count>0 then confirmCandidate(previous,nil,true) end
     local match={count=0,plate=plate,token=plateUnit(plate),position=samplePosition(plate),
         expires=now+window,at=now,source=source,rangedAuto=rangedAuto,castID=castID,expectedSchool=expectedSchool}
     if previous and previous.count==0 then match.blockedUntil=previous.expires end
@@ -1015,7 +1026,8 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expe
     end
     -- A same-frame cast can extend a solo swing's window after this timer is set.
     C_Timer.After((solo and maxSoloRangedWindow or matchWindow)+2*matchWindow,function()
-        if pending==match and (match.count==0 or match.count>(match.limit or 1)) then
+        if pending==match then
+            confirmCandidate(match,nil,true)
             pending=nil
         end
     end)
@@ -1036,8 +1048,19 @@ local function namedCastPlate(name,selected)
     end
     return found
 end
+local fallbackDot
+local function recoverPeriodicTarget()
+    if not H.usingNativeOutgoing or not fallbackDot then return end
+    local elapsed=GetTime()-fallbackDot.at
+    if elapsed>1 then fallbackDot=nil; return end
+    local plate=eligible('target')=='enemy' and getPlate('target')
+    if plate and periodic:BindRecentOwnedAura('target',plate,fallbackDot.spell,fallbackDot.at) then
+        fallbackDot=nil
+        H.SetNativeOutgoing(false)
+    end
+end
 local function personalAction(event,unitOrDuration,a,b,c)
-    if H.usingNativeOutgoing or not GrinHitsCharDB.damage or not GrinHitsCharDB.personalOnly then return end
+    if not GrinHitsCharDB.damage or not GrinHitsCharDB.personalOnly then return end
     if not H.IsActive() or GrinHitsCharDB.target=='off' then return end
     if event=='UNIT_SPELLCAST_SUCCEEDED' and H.Plain(unitOrDuration)=='player' and type(H.Plain(b))=='number' then
         if not groundRule(H.Plain(b)) then periodic:Remember(H.Plain(b)) end
@@ -1051,6 +1074,7 @@ local function personalAction(event,unitOrDuration,a,b,c)
             if H.Plain(a)==2 then -- PlayerSwingType.Ranged
                 window=math.min(maxSoloRangedWindow,math.max(soloProjectileWindow,duration+matchWindow))
             end
+            if H.usingNativeOutgoing then H.SetNativeOutgoing(false); fallbackDot=nil end
             recordAction(plate,'swing',window,window~=nil)
         end
         return
@@ -1073,15 +1097,25 @@ local function personalAction(event,unitOrDuration,a,b,c)
         return
     end
     local cast=findSentCast(H.Plain(a),H.Plain(b),true)
-    beginAreaCast(H.Plain(b),H.Plain(a),cast and cast.plate)
+    local bound=cast and cast.plate and (plate==cast.plate or (cast.token and getPlate(cast.token)==cast.plate))
+    if H.usingNativeOutgoing and bound and not isAreaSpell(cast.spell) then
+        H.SetNativeOutgoing(false)
+        fallbackDot=nil
+    end
     local ground=groundRule(H.Plain(b))
-    if ground and not ground.channel then
+    if not H.usingNativeOutgoing then beginAreaCast(H.Plain(b),H.Plain(a),cast and cast.plate) end
+    if not H.usingNativeOutgoing and ground and not ground.channel then
         local now=GetTime()
         startGround(ground,H.Plain(a),H.Plain(b),now,now+ground.duration,ground.period)
     end
     if cast and ((cast.noRecipient and not cast.plate) or ground) and GrinHitsCharDB.nativeFallback and H.groupKey~='useSolo' then
+        local alreadyNative=H.usingNativeOutgoing
         H.SetNativeOutgoing(true)
         if H.usingNativeOutgoing then
+            if not alreadyNative then clearMatches(); periodic:Clear() end
+            fallbackDot={spell=cast.spell,at=GetTime()}
+            recoverPeriodicTarget()
+            if alreadyNative or not H.usingNativeOutgoing then return end
             local context=H.nativeOutgoingGeneration
             C_Timer.After(2,function()
                 if H.usingNativeOutgoing and H.nativeOutgoingGeneration==context and not InCombatLockdown() then
@@ -1089,7 +1123,7 @@ local function personalAction(event,unitOrDuration,a,b,c)
                 end
             end)
         end
-    elseif cast and cast.plate and (plate==cast.plate or (cast.token and getPlate(cast.token)==cast.plate)) then
+    elseif bound and not H.usingNativeOutgoing then
         plate=cast.plate
         local spell,id=cast.spell,cast.id
         if (ground or not periodic:Bind(plate,spell,id)) and (not ground or directAreaSchool(spell)) then
@@ -1102,6 +1136,7 @@ end
 local recentEnemies={}
 local finalHitWindow=6
 local function updateContext()
+    fallbackDot=nil
     if H.usingNativeOutgoing then H.SetNativeOutgoing(false) end
     recentEnemies={}
     H.groupKey=H.GroupKey()
@@ -1325,6 +1360,7 @@ events:SetScript('OnEvent',function(self,event,...)
         createLane('player',-130,-90,'Preview · incoming')
         createLane('target',130,60,'Preview · target, all sources')
         self:RegisterUnitEvent('UNIT_COMBAT','player','target')
+        self:RegisterUnitEvent('UNIT_AURA','target')
         self:RegisterEvent('PLAYER_SWING')
         self:RegisterUnitEvent('UNIT_SPELLCAST_SENT','player')
         self:RegisterUnitEvent('UNIT_SPELLCAST_SUCCEEDED','player')
@@ -1340,6 +1376,8 @@ events:SetScript('OnEvent',function(self,event,...)
         self:RegisterEvent('PLAYER_LEAVING_WORLD')
         H.HookPortraitText()
         if H.CreateSettings then H.CreateSettings() end
+    elseif event=='UNIT_AURA' then
+        recoverPeriodicTarget()
     elseif event=='UNIT_COMBAT' then
         combatEvent(self,event,...)
     elseif event=='PLAYER_SWING' or event=='UNIT_SPELLCAST_SENT' or event=='UNIT_SPELLCAST_SUCCEEDED' then

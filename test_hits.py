@@ -1292,6 +1292,35 @@ do
  event('UNIT_SPELLCAST_SUCCEEDED','player','lance2',1312002); advance(.389)
  hit(16); hit(32); advance(.121); hit(16); advance(.16)
  assert(renderedHits(before)==2,'Frostbolt and Ice Lance should survive a simultaneous shadow proc')
+ -- A queued instant and a projectile can arrive more than one 150ms batch
+ -- apart. Both real impacts still belong within the existing solo window.
+ for _,gap in ipairs({.08,.151,.25,.6,1.5}) do
+  advance(4); before=#fontCalls
+  cast('Wolf',7322)
+  event('UNIT_SPELLCAST_SENT','player','Wolf','staggered-lance',1312002)
+  event('UNIT_SPELLCAST_SUCCEEDED','player','staggered-lance',1312002)
+  advance(.4); hit(16); advance(gap); hit(16); advance(.16)
+  assert(renderedHits(before)==2,'Frostbolt/Ice Lance lost a hit with '..gap..' seconds between impacts')
+ end
+ -- Render the first hit without waiting for the entire travel deadline. No
+ -- second impact means no second splat, including when the pending cast expires.
+ advance(4); before=#fontCalls
+ cast('Wolf',7322)
+ event('UNIT_SPELLCAST_SENT','player','Wolf','single-lance',1312002)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','single-lance',1312002)
+ advance(.4); hit(16); advance(.16)
+ assert(renderedHits(before)==1,'first projectile waited for the other spell')
+ advance(4); assert(renderedHits(before)==1,'invented an impact for an unused cast')
+ hit(16); advance(.2); assert(renderedHits(before)==1,'accepted a hit after the projectile deadline')
+ -- A target change/removal after the first flush must not replay that hit.
+ advance(4); before=#fontCalls
+ cast('Wolf',7322)
+ event('UNIT_SPELLCAST_SENT','player','Wolf','departing-lance',1312002)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','departing-lance',1312002)
+ advance(.4); hit(16); advance(.16)
+ event('PLAYER_TARGET_CHANGED'); event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+ advance(.3); assert(renderedHits(before)==1,'target loss replayed a flushed projectile')
+ event('NAME_PLATE_UNIT_ADDED','nameplate8')
  C_Spell.IsSpellHarmful=savedHarmful
 end
 -- Exercise the installed spell data and the normal event handler together.
@@ -1431,6 +1460,15 @@ do
  event('UNIT_SPELLCAST_SENT','player',opaque,'unbound',10894)
  event('UNIT_SPELLCAST_SUCCEEDED','player','unbound',10894)
  assert(H.usingNativeOutgoing,'unbound Pain should honor the chosen native fallback')
+ restricted=false
+ aura={spellId=10894,sourceUnit='party2',duration=18,expirationTime=now+18,timeMod=1}
+ event('UNIT_AURA','target'); assert(H.usingNativeOutgoing)
+ aura.sourceUnit='player'; aura.expirationTime=now+12
+ event('UNIT_AURA','target'); assert(H.usingNativeOutgoing,'old aura cannot confirm a new cast')
+ aura.expirationTime=now+18
+ event('UNIT_AURA','target'); assert(not H.usingNativeOutgoing)
+ advance(3); tickHit('target'); tickHit('nameplate8'); advance(.3)
+ assert(renderedHits(before)==3,'owned fresh aura should recover one tick across aliases')
  H.SetDisplayOption('nativeFallback',oldFallback)
  grouped=false; event('GROUP_ROSTER_UPDATE')
  C_Secrets,C_UnitAuras,canaccesstable=oldSecrets,oldAuras,oldAccess
@@ -1531,9 +1569,14 @@ counts(function() event('UNIT_SPELLCAST_SENT','player',secret,'cancelled',123); 
 counts(function() cast(secret,9); hit() end,0)
 counts(function() cast('Other mob',123); hit() end,0)
 assert(not H.usingNativeOutgoing)
-counts(function() cast(secret,123); hit(); plateHit(); swing(); hit() end,0)
+counts(function() cast(secret,123); hit(); plateHit() end,0)
 assert(H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='1' and values[periodic]=='1')
 counts(function() event('UNIT_COMBAT','player','WOUND','',67,1) end,1)
+counts(function() swing(); hit() end,1)
+assert(not H.usingNativeOutgoing)
+counts(function() cast(secret,123); hit() end,0)
+counts(function() cast('Wolf',123); hit() end,1)
+counts(function() cast(secret,123); hit() end,0)
 event('PLAYER_REGEN_ENABLED')
 assert(not H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='0' and values[periodic]=='0')
 counts(function() cast('Wolf',123); hit() end,1)
