@@ -33,3 +33,7 @@ The archive SHA-256 is `c4ca1b50513bb59d1e94d24b5ec1502d46dffad7bf8a5f0ade12b72e
 Reviewed runtime commit `27394fb` on December 5, 2026 under the [CurseForge moderation policies](https://support.curseforge.com/support/solutions/articles/9000197279-moderation-policies), revised October 22, 2026. Checked the public listing through its metadata mirror, the release notes and the 40 archive entries. The avatar, gallery and runtime artwork match the reviewed beta. The build includes numeric school metadata from the previously credited pinned source. No moderation issue identified.
 
 Archive SHA-256 is `a705892af4da4fd99dd5128c400f188fa5fea71f4b2cbb0e84540523e7640a71`. The extracted build passed the Lua 5.1 and 5.4 regression suites and periodic spell tests, including replay coverage for the Bloodfury proc overlap.
+
+## Beta publication review for 0.6.19-beta.7
+
+Reviewed December 9, 2026 against the October 22, 2026 CurseForge moderation policies. Checked the English project description, experimental limitations, gallery, original 400 × 400 avatar, changelog and packaged manifest. The 40-entry archive for runtime commit da4ad33 passed integrity checks and the extracted hitsplat and periodic suites on Lua 5.1 and 5.4. The public package excludes the development monitor and player logs. Archive SHA-256 6e59240e9516aff3d4c3ea4a3ce8497118d9f141b54e6fde39ef8068357264ed.
