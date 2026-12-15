@@ -33,9 +33,20 @@ function H.ExportSettings()
         parts[#parts + 1] = type(pos) == 'table' and type(pos.x) == 'number' and type(pos.y) == 'number'
             and numberText(pos.x) .. ',' .. numberText(pos.y) or '-'
     end
-    if db.critThickness ~= 2 or db.healCritThickness ~= 2 then
+    local visibility = {}
+    for _, group in ipairs(groups) do
+        local keys = H.unitVisibility[group]
+        visibility[#visibility+1] = db[keys.damage] and '1' or '0'
+        visibility[#visibility+1] = db[keys.healing] and '1' or '0'
+    end
+    local mask = table.concat(visibility)
+    if mask ~= '111111' or db.critThickness ~= 2 or db.healCritThickness ~= 2 then
         parts[#parts + 1] = db.critThickness
         parts[#parts + 1] = db.healCritThickness
+        if mask ~= '111111' then
+            parts[#parts+1] = mask
+            return 'GHS5:' .. table.concat(parts, ';') .. ';end'
+        end
         return 'GHS4:' .. table.concat(parts, ';') .. ';end'
     end
     return 'GHS3:' .. table.concat(parts, ';') .. ';end'
@@ -69,11 +80,11 @@ end
 
 local function decode(text)
     if type(text) ~= 'string' or #text > 4096 then return end
-    local version, payload = text:match('^%s*GHS([1234]):([^%c]+);end%s*$')
+    local version, payload = text:match('^%s*GHS([12345]):([^%c]+);end%s*$')
     if not payload then return end
     local parts = {}
     for token in (payload .. ';'):gmatch('(.-);') do parts[#parts + 1] = token end
-    if #parts ~= 1 + #choices + #ranges + #groups + #colors + #legacyAnchors + (version == '4' and 2 or 0) then return end
+    if #parts ~= 1 + #choices + #ranges + #groups + #colors + #legacyAnchors + (version == '5' and 3 or version == '4' and 2 or 0) then return end
     local bits = parts[1]
     if version == '1' then bits = bits .. '1' end
     if version == '1' or version == '2' then bits = bits .. '1' end
@@ -115,9 +126,18 @@ local function decode(text)
         end
     end
     for _, key in ipairs({'critThickness', 'healCritThickness'}) do
-        local value = version == '4' and take() or '2'
+        local value = (version == '4' or version == '5') and take() or '2'
         if value ~= '1.5' and not value:match('^[123]$') then return end
         db[key] = math.min(tonumber(value), 2)
+    end
+    if version == '5' then
+        local mask = take()
+        if #mask ~= 6 or mask:find('[^01]') then return end
+        for i, group in ipairs(groups) do
+            local keys = H.unitVisibility[group]
+            db[keys.damage] = mask:sub(2*i-1,2*i-1) == '1'
+            db[keys.healing] = mask:sub(2*i,2*i) == '1'
+        end
     end
     return db
 end

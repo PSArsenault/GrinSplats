@@ -268,12 +268,22 @@ end
 
 local function visibilityControls(page, updatePreview)
     local controls = {}
+    local rows = {{'enemy','Enemies','enemy'}, {'friendly','Friendly units','friendly'}, {'player','My character','self'}}
     local function refresh()
         local db = GrinHitsCharDB
         local enemies = db.target ~= 'off'
         controls.enemy:SetChecked(enemies)
         controls.friendly:SetChecked(db.friendly)
         controls.player:SetChecked(db.player)
+        for _,row in ipairs(rows) do
+            local enabled = controls[row[1]]:GetChecked()
+            for kind,key in pairs(H.unitVisibility[row[3]]) do
+                local control=controls[key]
+                control:SetChecked(db[key])
+                control:SetEnabled(enabled and db[kind])
+                control:SetAlpha(control:IsEnabled() and 1 or .5)
+            end
+        end
         controls.body:SetChecked(db.selfAnchor == 'body')
         controls.body:SetEnabled(db.player)
         controls.body:SetAlpha(db.player and 1 or .5)
@@ -282,7 +292,7 @@ local function visibilityControls(page, updatePreview)
         controls.personalOnly:SetEnabled(enemies)
         controls.personalOnly:SetAlpha(enemies and 1 or .5)
         controls.nativeFallback:SetChecked(db.nativeFallback)
-        controls.nativeFallback:SetEnabled(enemies and db.damage and db.personalOnly and not db.keepScrollingText)
+        controls.nativeFallback:SetEnabled(enemies and db.damage and db.enemyDamage and db.personalOnly and not db.keepScrollingText)
         controls.nativeFallback:SetAlpha(controls.nativeFallback:IsEnabled() and 1 or .5)
         controls.keepScrollingText:SetChecked(db.keepScrollingText)
         controls.useSolo:SetChecked(db.useSolo)
@@ -297,15 +307,21 @@ local function visibilityControls(page, updatePreview)
         end)
     end
     label(page, 'Visibility', 0, 0, 'GameFontNormal')
-    option('enemy', 'Enemies', 0, -21)
-    option('friendly', 'Friendly units', 183, -21)
-    option('player', 'My character', 0, -56)
-    option('body', 'Prefer my nameplate over my portrait', 15, -83)
+    label(page, 'Damage', 166, 0, 'GameFontNormalSmall')
+    label(page, 'Healing', 244, 0, 'GameFontNormalSmall')
+    for i,row in ipairs(rows) do
+        local y = -21 - (i-1)*30
+        local keys = H.unitVisibility[row[3]]
+        option(row[1], row[2], 0, y)
+        option(keys.damage, '', 175, y)
+        option(keys.healing, '', 253, y)
+    end
+    option('body', 'Prefer my nameplate over my portrait', 15, -113)
     option('otherFights', "Show damage in other players' fights", 0, -149)
     option('personalOnly', 'Only my outgoing damage (experimental)', 0, -178)
-    label(page, 'Shared targets can make spell ownership uncertain.', 4, -209, 'GameFontHighlightSmall')
+    label(page, 'Party estimates can miss hits or include others’ damage.', 4, -209, 'GameFontHighlightSmall')
     option('nativeFallback', 'Use Blizzard damage as a fallback in groups', 0, -233)
-    local fallbackHelp = label(page, 'Use Blizzard numbers for unclear casts. Hitsplats can resume on a confirmed cast, swing, or player-owned damage effect.', 4, -263, 'GameFontHighlightSmall')
+    local fallbackHelp = label(page, 'Uses Blizzard numbers when tracking is lost. A new cast, swing or owned effect can restore hitsplats.', 4, -263, 'GameFontHighlightSmall')
     fallbackHelp:SetWidth(320)
     fallbackHelp:SetJustifyH('LEFT')
     option('keepScrollingText', 'Keep scrolling combat text', 0, -307)

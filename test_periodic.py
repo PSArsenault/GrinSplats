@@ -20,7 +20,8 @@ local function advance(t)
     now=t
     for i=#work,1,-1 do if work[i][1]<=now then table.remove(work,i)[2]() end end
 end
-function H.Trace() end
+local hidden=setmetatable({},{__index=function() error('accessed a secret') end})
+function issecretvalue(value) return rawequal(value,hidden) end
 H.groupKey='useSolo'
 local damage,position={},{}
 local enemy1={unit='nameplate1'}
@@ -64,9 +65,11 @@ aura=nil; advance(start+6); assert(not hit(enemy2,'nameplate2',8))
 -- subsequent ticks cannot match on a previously observed target.
 h:Clear(); H.groupKey='useSolo'; start=now
 UnitChannelInfo=function() return 'channel',nil,nil,start*1000,(start+3)*1000,false,false,2222 end
-assert(h:Bind(enemy2,2222,'chan')); h:Channel('UNIT_SPELLCAST_CHANNEL_START','chan',2222,nil)
+assert(h:Bind(enemy2,2222,'chan') and not h:HasActive())
+h:Channel('UNIT_SPELLCAST_CHANNEL_START','chan',2222,nil)
+assert(h:HasActive())
 advance(start+.75); assert(hit(enemy2,'target',16)); advance(start+.8); assert(#damage==6)
-h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','chan',2222,nil)
+h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','chan',2222,nil); assert(not h:HasActive())
 advance(start+1.5); assert(not hit(enemy2,'target',16))
 -- A future spell with explicit public damage school/cadence is still
 -- eligible, and requires an actual player-owned aura at the destination.
@@ -93,5 +96,161 @@ h:Bind(enemy1,55557,'composite')
 advance(start+2); assert(not hit(enemy1,'target',8) and hit(enemy1,'target',4))
 advance(start+2.1); advance(start+4); assert(hit(enemy1,'target',32))
 advance(start+4.1); assert(#damage==10)
+-- Two priests can each have the same rank of Pain on one mob. The ID
+-- lookup would only see the other priest. Do not retry a filtered miss.
+h:Clear(); H.groupKey='useParty'; start=now
+H.periodicSpells[10894]={school=32,period=3,duration=18}
+local name,queries,blocked='Mot de l’ombre : Douleur',0,false
+local mine={spellId=10894,sourceUnit='player',duration=18,expirationTime=start+18,timeMod=1}
+local other={spellId=10894,sourceUnit='party1',duration=18,expirationTime=start+18,timeMod=1}
+C_Spell.GetSpellName=function(id) assert(id==10894 and not secret and not blocked); return name end
+C_Secrets.ShouldSpellAuraBeSecret=function(id) assert(id==10894); return blocked end
+C_UnitAuras.GetUnitAuraBySpellID=function() error('unfiltered lookup on a shared mob') end
+C_UnitAuras.GetAuraDataBySpellName=function(unit,requested,filter)
+    assert((unit=='target' or unit=='nameplate1') and requested==name and filter=='HARMFUL|PLAYER')
+    queries=queries+1; return aura
+end
+local function bindPain() return h:BindRecentOwnedAura('target',enemy1,10894,start) end
+h:Remember(10894); assert(not h:HasActive(),'an unbound success is not an active effect')
+aura=mine; secret=true; assert(not bindPain()); secret=false
+blocked=true; assert(not bindPain()); blocked=false
+local publicName=name; name=hidden; assert(not bindPain()); name=publicName
+assert(not h:BindRecentOwnedAura(hidden,enemy1,10894,start))
+assert(not h:BindRecentOwnedAura('target',enemy1,hidden,start))
+assert(not h:BindRecentOwnedAura('target',enemy1,10894,hidden))
+assert(queries==0)
+aura=nil; assert(not bindPain()); aura=other; assert(not bindPain())
+aura=hidden; assert(not bindPain())
+aura=setmetatable({},{__index=function() error('read locked table') end})
+canaccesstable=function() return false end; assert(not bindPain())
+canaccesstable=function() return true end
+aura=mine; mine.spellId=10893; assert(not bindPain()); mine.spellId=10894
+for _,key in ipairs({'spellId','sourceUnit','timeMod','duration','expirationTime'}) do
+    local saved=mine[key]; mine[key]=hidden; assert(not bindPain()); mine[key]=saved
+end
+assert(not h:HasActive() and bindPain() and h:HasActive())
+enemy1.unit='nameplate9'; assert(not h:HasActive()); enemy1.unit='nameplate1'
+-- Fallback cancels a queued render and consumes its alias. The next
+-- verified tick remains eligible on the original nameplate.
+advance(start+3); assert(hit(enemy1,'target',32)); h:Pause()
+assert(h:HasActive() and hit(enemy1,'nameplate1',32))
+advance(start+3.3); assert(#damage==10)
+advance(start+6); assert(hit(enemy1,'nameplate1',32)); advance(start+6.3); assert(#damage==11)
+advance(start+9); secret=true
+assert(not hit(enemy1,'target',32) and h:HasActive(),'preserve ownership without using hidden data')
+secret=false; advance(start+12); assert(hit(enemy1,'target',32)); advance(start+12.3); assert(#damage==12)
+aura=nil; advance(start+15); assert(not hit(enemy1,'target',32) and not h:HasActive())
+-- A validated named cast remains independently usable when a previously
+-- public aura is hidden. Removed, avoided and expired casts are inactive.
+h:Clear(); start=now; aura=mine; mine.expirationTime=now+18
+assert(h:Bind(enemy1,10894,'named') and h:HasActive())
+advance(start+3); assert(hit(enemy1,'target',32)); h:Pause()
+secret=true; advance(start+6); assert(hit(enemy1,'target',32))
+advance(start+6.3); assert(#damage==13)
+h:Remove('nameplate1',nil,true); assert(not h:HasActive())
+h:Bind(enemy1,10894,'miss')
+assert(h:Impact(enemy1,'target',true,'avoid','Miss',false,32) and not h:HasActive())
+h:Pause(); h:Remove('nameplate1',nil,true); assert(#damage==13)
+h:Bind(enemy1,10894,'expire'); advance(now+18); assert(not h:HasActive())
+-- A public cast ID and stable plate give a provisional schedule. Reports
+-- can lag the nominal cadence. Require convergence and fresh feedback.
+h:Clear(); start=now; secret=true
+local count=#damage
+assert(h:Bind(enemy1,19280,'delayed',true) and not h:HasActive())
+for i=1,5 do
+ advance(start+3*i+.105)
+ assert(hit(enemy1,'target',32,hidden)); assert(hit(enemy1,'nameplate1',32,hidden))
+ advance(start+3*i+.18); assert(#damage==count+i)
+end
+assert(h.cadence.debuff.offset>.10 and h.cadence.debuff.offset<.11)
+advance(start+18-.06); assert(not hit(enemy1,'target',32))
+advance(start+18+.105); assert(hit(enemy1,'target',32)); advance(start+18.25)
+assert(#damage==count+6)
+advance(start+21.10); assert(hit(enemy1,'target',32)); advance(start+21.13)
+assert(hit(enemy1,'target',32)); advance(start+21.25)
+assert(#damage==count+6,'an ambiguous pair must not render or calibrate')
+advance(start+24.105); assert(hit(enemy1,'target',32)); advance(start+24.25)
+assert(#damage==count+7,'last tick survives an isolated missed tick')
+h:Clear(); assert(not h.cadence); start=now
+h:Bind(enemy1,19280,'stale',true); advance(start+9)
+assert(not hit(enemy1,'target',32),'do not revive a stale series on a coincidental hit')
+h:Clear(); start=now
+h:Bind(enemy2,2222,'interrupt',true)
+h:Channel('UNIT_SPELLCAST_CHANNEL_START','interrupt',2222,nil)
+advance(start+.84); h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','interrupt',2222,nil)
+advance(start+1); assert(not hit(enemy2,'target',16),'a clipped channel cannot claim another caster’s tick')
+advance(start+2); assert(not hit(enemy2,'target',16))
+assert(#damage==count+7,'no synthetic ticks after last impact')
+-- Released projectiles must not move a newer application or a public aura.
+h:Clear(); start=now
+H.projectileSpells={[1111]=true}
+h:Bind(enemy1,1111,'old',true); advance(start+.1); h:Bind(enemy1,1111,'new',true)
+local impact={kind='hit',plate=enemy1,school=4,at=start+.45}
+h:Land(enemy1,1111,'old',impact)
+local dot=h.plates[enemy1][1111]
+assert(dot.inFlight=='new' and dot.start==now)
+advance(start+2.45); assert(not hit(enemy1,'target',4),'unconfirmed projectile claimed a tick')
+h:Clear(); start=now
+h:Bind(enemy1,1111,'public',true)
+h:Attach(enemy1,1111,H.periodicSpells[1111],start+.3,start+8.3,2,true)
+impact.at=start+.5; h:Land(enemy1,1111,'public',impact)
+assert(h.plates[enemy1][1111].start==start+.3,'public aura start changed')
+-- The observer requires a new, readable bar for the exact spell and a
+-- surviving recipient. It cannot infer numbers or tick from a timer.
+do
+ H.periodicSpells[18807]={school=32,period=1,duration=3,channel=true}
+ local function bind()
+  h:Clear(); start=now
+  UnitChannelInfo=function() return nil,nil,nil,start*1000,(start+3)*1000,nil,nil,18807,nil,nil,12 end
+  assert(h:Bind(enemy1,18807,'tracked',true,12))
+ end
+ local function reject()
+  advance(start+.01); advance(start+1)
+  assert(not hit(enemy1,'target',32) and not h:HasActive(),'invalid channel recovered')
+ end
+ local base=#damage
+ bind(); UnitChannelInfo=nil; reject()
+ bind(); UnitChannelInfo=function() end; reject()
+ bind(); UnitChannelInfo=function() return nil,nil,nil,hidden,hidden,nil,nil,hidden end; reject()
+ bind(); C_Secrets.ShouldUnitSpellCastBeSecret=function() return true end
+ UnitChannelInfo=function() error('queried a restricted channel') end
+ reject(); C_Secrets.ShouldUnitSpellCastBeSecret=nil
+ bind(); UnitChannelInfo=function() return nil,nil,nil,start*1000,(start+3)*1000,nil,nil,2222 end; reject()
+ bind(); UnitChannelInfo=function() return nil,nil,nil,start*1000,(start+3)*1000,nil,nil,18807,nil,nil,11 end; reject()
+ bind(); UnitChannelInfo=function() return nil,nil,nil,(start-1)*1000,(start+2)*1000,nil,nil,18807 end; reject()
+ bind(); h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','tracked',18807); reject()
+ bind(); h:Pause(); reject()
+ bind(); h:Remove('nameplate1',nil,false); reject()
+ bind(); enemy1.unit='nameplate9'; reject(); enemy1.unit='nameplate1'
+ bind(); advance(start+.01); UnitChannelInfo=function() end
+ advance(start+1); assert(not hit(enemy1,'target',32),'missing STOP kept a stale recovery')
+ bind(); advance(start+.01); advance(start+1); assert(hit(enemy1,'target',32))
+ advance(start+1.02); assert(hit(enemy1,'target',32)); advance(start+1.2)
+ assert(#damage==base,'competing reports earned a recovered tick')
+ -- Public pushback update, 1 s, 2 s and one real report near 2.25 s.
+ -- STOP alone must never create the partial slot or reopen the old tail.
+ local function shortened(update,collision)
+  bind()
+  h:Channel('UNIT_SPELLCAST_CHANNEL_START','tracked',18807,nil,nil,12)
+  advance(start+.2)
+  if update then
+   UnitChannelInfo=function() return nil,nil,nil,start*1000,(start+2.25)*1000,nil,nil,18807,nil,nil,12 end
+   h:Channel('UNIT_SPELLCAST_CHANNEL_UPDATE','tracked',18807,nil,nil,12)
+  end
+  for i=1,2 do
+   advance(start+i); assert(hit(enemy1,'target',32)); advance(start+i+.18)
+  end
+  advance(start+2.25)
+  if not update then h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','tracked',18807) end
+  assert(hit(enemy1,'target',32)==update)
+  if collision then advance(start+2.26); assert(hit(enemy1,'target',32)) end
+  advance(start+2.31)
+  base=base+((update and not collision) and 3 or 2)
+  assert(#damage==base,'bad shortened channel end')
+  advance(start+3); h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','tracked',18807)
+  assert(not hit(enemy1,'target',32),'late stop extended shortened channel')
+ end
+ shortened(true,false); shortened(true,true); shortened(false,false)
+end
 """)
-print("PASS: periodic binding, recorded Plague ticks, hybrid spells, aliasing, owned auras, channels and unknown spell metadata")
+print("PASS: periodic binding, Plague, hybrids, aliases, shared auras, restrictions, fallback, channels and spell metadata")

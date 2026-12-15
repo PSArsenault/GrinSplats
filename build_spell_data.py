@@ -28,6 +28,43 @@ def school(card):
 
 DIRECT = re.compile(r"^[ \t]*E_(?:SCHOOL_DAMAGE|HEALTH_LEECH|WEAPON_DAMAGE(?:_NOSCHOOL)?|NORMALIZED_WEAPON_DMG|WEAPON_PERCENT_DAMAGE)\b[^\n]*", re.M)
 HOSTILE_AREA = {15, 16, 24, 54, 104}
+# For estimates only. These single-target families can have travel time.
+# Never assume every ranged ability has a projectile (e.g. Mind Blast).
+PROJECTILE_FAMILIES = {
+    "Fireball", "Pyroblast", "Frostbolt", "Ice Lance", "Shadow Bolt", "Incinerate",
+    "Lightning Bolt", "Lava Burst", "Wrath", "Arcane Shot", "Aimed Shot", "Steady Shot",
+    "Frostfire Bolt", "Spellfrost Bolt", "Chaos Bolt", "Hammer of Wrath", "Arcane Barrage",
+}
+# Only verified non-damaging actions. Some control debuffs have a delayed
+# damage component in a separate spell, so an aura effect alone is insufficient.
+UTILITY_FAMILIES = {
+    "druid": {"Soothe Animal", "Hibernate"},
+    "hunter": {"Hunter's Mark", "Concussive Shot"},
+    "mage": {"Polymorph"},
+    "paladin": {"Hammer of Justice"},
+    "priest": {"Silence", "Mind Soothe"},
+    "rogue": {"Sap"},
+    "shaman": {"Purge"},
+    "warlock": {"Curse of Weakness"},
+    "warrior": {"Disarm"},
+}
+# Other cards of the same name include triggers or proc effects.
+UTILITY_IDS = {2096, 10909, 15286}  # Mind Vision, Vampiric Embrace
+
+
+def weapon_action(card, name, rows):
+    """Identify explicit single-target weapon actions with a known school."""
+    # NOSCHOOL uses the equipped weapon's school, which can differ from
+    # the spell card. Require player-action metadata to avoid passive strikes.
+    if not any("WEAPON" in row and "target=[6,0]" in row for row in rows):
+        return False
+    if any("NOSCHOOL" in row or area_effect(row) for row in rows):
+        return False
+    tooltip = re.search(r"^tooltip\s+(.+)$", card, re.M)
+    return (not name.startswith(("Test ", "Copy of "))
+            and bool(re.search(r"^(cost|cooldown|cast|gcd)[ \t]+", card, re.M))
+            and bool(tooltip)
+            and not re.search(r"\b(enemies|multiple targets|other targets|additional targets)\b", tooltip[1], re.I))
 
 
 def area_effect(line):
@@ -69,6 +106,8 @@ def targeted_periodic(card, cards):
 
 def generate_combat(source):
     periodic, areas, direct_schools = defaultdict(set), defaultdict(set), defaultdict(set)
+    weapons = defaultdict(set)
+    projectiles, utility = set(), set()
     for directory in sorted(path for path in source.iterdir() if path.is_dir()):
         cards = class_cards(directory.glob("*.txt"))
         families = defaultdict(list)
@@ -79,9 +118,23 @@ def generate_combat(source):
         family_id = {spell: min(ids) for ids in families.values() if len(ids)>1 for spell in ids}
         for spell, card in cards.items():
             element = school(card)
-            if element and any(row.lstrip().startswith(('E_SCHOOL_DAMAGE ', 'E_HEALTH_LEECH ')) and 'target=[6,0]' in row for row in DIRECT.findall(card)):
+            header = re.search(r"^\d+ (.+?)(?: \(Rank \d+\))?[ \t]*$", card, re.M)
+            name = header[1] if header else ""
+            rows = DIRECT.findall(card)
+            if spell in UTILITY_IDS or (name in UTILITY_FAMILIES.get(directory.name, ())
+                                        and "target=[6,0]" in card):
+                if rows or re.search(r"\b(?:A_PERIODIC_\w+|E_TRIGGER_SPELL|E_CREATE_AREATRIGGER)\b", card):
+                    raise ValueError(f"Review utility spell {spell} for damage or triggered effects")
+                utility.add(spell)
+            if element and any(row.lstrip().startswith(('E_SCHOOL_DAMAGE ', 'E_HEALTH_LEECH ')) and 'target=[6,0]' in row for row in rows):
                 direct_schools[element].add(spell)
-            if element and any(area_effect(line) for line in DIRECT.findall(card)):
+                if name in PROJECTILE_FAMILIES:
+                    projectiles.add(spell)
+            elif element and weapon_action(card, name, rows):
+                weapons[element].add(spell)
+                if name in PROJECTILE_FAMILIES or re.search(r"^defense[ \t]+ranged\b", card, re.M):
+                    projectiles.add(spell)
+            if element and any(area_effect(line) for line in rows):
                 areas[element].add(spell)
             rule = targeted_periodic(card, cards)
             if rule:
@@ -107,6 +160,14 @@ def generate_combat(source):
     for element, ids in sorted(direct_schools.items()):
         members = ",".join(map(str, sorted(ids)))
         lines.append(f"direct({element},{{{members}}})")
+    lines.append("H.weaponSpellSchools={}")
+    for element, ids in sorted(weapons.items()):
+        members = ",".join(map(str, sorted(ids)))
+        lines.append(f"for _,id in ipairs({{{members}}}) do H.weaponSpellSchools[id]={element} end")
+    lines += ["H.utilitySpells={}", "for _,id in ipairs({" + ",".join(map(str, sorted(utility))) +
+              "}) do H.utilitySpells[id]=true end"]
+    lines += ["H.projectileSpells={}", "for _,id in ipairs({" + ",".join(map(str, sorted(projectiles))) +
+              "}) do H.projectileSpells[id]=true end"]
     for element, ids in sorted(areas.items()):
         members = ",".join(map(str,sorted(ids)))
         lines.append(f"area({element},{{{members}}})")

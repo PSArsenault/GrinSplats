@@ -24,6 +24,39 @@ function H.GroupKey()
     if H.Plain(IsInGroup()) then return 'useParty' end
     return 'useSolo'
 end
+-- Count the same roster as GroupKey. A one-person party still follows
+-- the user's Party visibility setting. Unknown size never implies solo.
+function H.GroupSize(group)
+    if (group or H.groupKey)=='useSolo' then return 1 end
+    if not GetNumGroupMembers then return end
+    local size
+    if LE_PARTY_CATEGORY_INSTANCE and H.Plain(IsInGroup(LE_PARTY_CATEGORY_INSTANCE)) then
+        size=H.Plain(GetNumGroupMembers(LE_PARTY_CATEGORY_INSTANCE))
+    else
+        size=H.Plain(GetNumGroupMembers())
+    end
+    if type(size)=='number' and size>0 and size%1==0 then return size end
+end
+-- Raid is a visibility choice. A raid roster inside a dungeon can still
+-- use the party matcher. Never infer actual membership from instance capacity.
+function H.DungeonID(group)
+    if not GetInstanceInfo or (group~='useParty' and group~='useRaid') then return end
+    local _,kind,_,_,_,_,_,id=GetInstanceInfo()
+    kind,id=H.Plain(kind),H.Plain(id)
+    if type(id)~='number' or id<=0 then return end
+    if group=='useParty' then
+        if kind=='party' then return id end
+        return
+    end
+    -- Blackrock Spire (229) hosts both wings. Permit the small UBRS
+    -- roster even if the instance itself is classified as a raid.
+    if kind~='party' and not (kind=='raid' and id==229) then return end
+    local size=H.GroupSize(group)
+    if size and size>=2 and size<=10 then return id end
+end
+function H.UsePartyMatching()
+    return H.groupKey=='useParty' or (H.groupKey=='useRaid' and H.dungeonRaidID~=nil)
+end
 function H.IsActive()
     return GrinHitsCharDB and GrinHitsCharDB.enabled and GrinHitsCharDB[H.groupKey or H.GroupKey()]~=false
 end

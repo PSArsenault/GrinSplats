@@ -91,7 +91,7 @@ function H.SyncBlizzardText()
     end
     releaseNativeDamage()
     local group=H.groupKey or H.GroupKey()
-    nativeRequested=nativeRequested and db.nativeFallback and db.personalOnly and db.damage
+    nativeRequested=nativeRequested and db.nativeFallback and db.personalOnly and db.damage and db.enemyDamage
         and db.target~='off' and (group=='useParty' or group=='useRaid') or false
     -- A player or another addon may have turned damage text off mid-fight.
     if H.usingNativeOutgoing and get(damageCVar)~='1' then nativeRequested=false end

@@ -1,5 +1,19 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.8
+
+### Choose damage and healing for each unit
+
+Open **General → Visibility** to choose damage and healing separately for enemies, friendly units and your character. You can show enemy damage, friendly heals and both on your portrait. Profiles and exported settings remember these choices. Older profiles still load.
+
+### Fewer gaps in personal damage
+
+- GrinSplats can pick up a missed channel start from your cast bar when WoW exposes it. This helps spells such as Mind Flay, Arcane Missiles and Drain Life. Interrupted channels stop tracking earlier, and a shortened channel can show its final tick when the game reports the hit.
+- The filter now uses timing and spell school to match more solo openings, weapon abilities, projectiles and periodic damage across classes. Two instant impacts from separate casts can both appear when they land together.
+- Dungeon groups of up to ten players can use the improved matching, including Upper Blackrock Spire. The **Raid** switch still controls visibility for raid groups. Utility spells are less likely to interrupt tracking.
+
+**Only my outgoing damage** remains experimental and off by default. Missing information can still hide some hits. When several players hit the same enemy, the filter can mistake another player's damage for yours. You can enable **Use Blizzard damage as a fallback in groups** in General.
+
 ## 0.6.19-beta.7
 
 In parties and raids, the experimental personal damage filter can now resume custom hitsplats during the same fight after switching to Blizzard damage numbers. A successful targeted cast with a confirmed nameplate or a player swing on a visible enemy can restore the display. For damage-over-time spells across classes, a fresh, readable debuff on the selected enemy can also restore it when the game identifies you as its caster. Older debuffs and another player's debuffs do not qualify. If the game withholds the needed information, Blizzard fallback remains available.

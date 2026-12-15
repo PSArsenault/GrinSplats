@@ -723,6 +723,25 @@ assert(laneAt(portrait).anchor[4]==12 and laneAt(portrait).anchor[5]==20+8)
 local steps=1
 while #timerQueue>0 do now=now+.45; table.remove(timerQueue,1)(); steps=steps+1 end
 assert(steps==8) -- deck omits the healing sample
+do
+ local db=GrinHitsCharDB
+ local oldOther=db.otherFights
+ db.target='all'; db.otherFights=true; db.healing=true
+ H.SetDisplayOption('enemyHealing',false); H.SetDisplayOption('friendlyDamage',false)
+ local function check(unit,action,visible)
+  now=now+2; local before=#fontCalls
+  frames[1].scripts.OnEvent(frames[1],'UNIT_COMBAT',unit,action,'',123,4)
+  assert((#fontCalls>before)==visible,unit..' '..action)
+ end
+ check('nameplate5','WOUND',true); check('nameplate5','HEAL',false)
+ check('nameplate6','WOUND',false); check('nameplate6','DODGE',false); check('nameplate6','HEAL',true)
+ check('player','WOUND',true); check('player','HEAL',true)
+ local share=H.ExportSettings()
+ assert(share:match('^GHS5:') and share:match(';100111;end$'))
+ assert(H.ImportSettings(share) and H.ExportSettings()==share)
+ H.SetDisplayOption('enemyHealing',true); H.SetDisplayOption('friendlyDamage',true)
+ GrinHitsCharDB.otherFights=oldOther; GrinHitsCharDB.healing=false
+end
 grouped=true; GrinHitsCharDB.selfAnchor='body'
 H.SetDisplayOption('useParty',true)
 frames[1].scripts.OnEvent(frames[1],'GROUP_ROSTER_UPDATE')
@@ -876,7 +895,8 @@ counts(function() cast('Wolf',123); now=now+.85; hit() end,1)
 -- the current event batch, without an impact delay or fade-in.
 local originalAfter=C_Timer.After
 local timers={}
-C_Timer.After=function(delay,callback) timers[#timers+1]={at=now+delay,callback=callback} end
+local function queueTimer(delay,callback) timers[#timers+1]={at=now+delay,callback=callback} end
+C_Timer.After=queueTimer
 local function advance(delay)
  local finish=now+delay
  while true do
@@ -1273,6 +1293,24 @@ do
  C_Spell.IsSpellHarmful=originalHarmful
  C_Secrets,C_UnitAuras,canaccesstable=oldSecrets,oldAuras,oldAccess
 end
+-- Party Frostbolt landed 503 ms after CAST_SUCCESS on a Screeching Roguefeather.
+do
+ local harmful=C_Spell.IsSpellHarmful
+ C_Spell.IsSpellHarmful=function(id) return id==8406 or harmful(id) end
+ local partyEnabled=GrinHitsCharDB.useParty
+ H.SetDisplayOption('useParty',true); grouped=true; event('GROUP_ROSTER_UPDATE')
+ for _,case in ipairs({'single','competing','unknown','wrong','expired'}) do
+  advance(4); local before=#fontCalls; cast('Wolf',8406)
+  advance(case=='expired' and .8 or .503)
+  local school=case=='unknown' and opaque or case=='wrong' and 32 or 16
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,school)
+  event('UNIT_COMBAT','target','WOUND','',opaque,school)
+  if case=='competing' then advance(.07); event('UNIT_COMBAT','target','WOUND','',opaque,16) end
+  advance(.4); assert(renderedHits(before)==(case=='single' and 1 or 0),case)
+ end
+ grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',partyEnabled)
+ C_Spell.IsSpellHarmful=harmful
+end
 -- Bloodfury recording: a Frostbolt and a Shadow proc landed together.
 do
  local savedHarmful=C_Spell.IsSpellHarmful
@@ -1409,6 +1447,247 @@ do
  event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
  C_Spell.IsSpellHarmful=prevHarmful
 end
+-- A first cast may have no public recipient, even before combat or threat.
+-- Replay real player events through the rendering path for all class families.
+do
+ local oldHarmful,oldMembers,oldParty=C_Spell.IsSpellHarmful,GetNumGroupMembers,GrinHitsCharDB.useParty
+ local oldThreat=threat.player.target
+ threat.player.target=nil
+ C_Spell.IsSpellHarmful=function() return true end
+ assert(H.groupKey=='useSolo' and plates.target==plates.nameplate8)
+ local function sample(spell,school,name,delay,expected)
+  advance(4)
+  local before=#fontCalls
+  event('UNIT_SPELLCAST_SENT','player',name,'opener',spell)
+  advance(1.5)
+  if delay<0 then tickHit('target',school); advance(-delay) end
+  event('UNIT_SPELLCAST_SUCCEEDED','player','opener',spell)
+  if delay>=0 then
+   advance(delay)
+   tickHit('nameplate8',school); tickHit('target',school)
+  end
+  advance(1)
+  assert(renderedHits(before)==expected,'opener '..spell..' delay '..delay..' got '..renderedHits(before))
+ end
+ for _,rank in ipairs({585,591,598,984,1004,6060,10933,10934}) do
+  sample(rank,2,opaque,.02,1)
+  sample(rank,2,'',.02,1)
+  sample(rank,2,opaque,-.07,1)
+  sample(rank,2,opaque,.11,1)
+  sample(rank,32,opaque,.01,0)
+  sample(rank,opaque,opaque,.01,0)
+  sample(rank,2,'different mob',.01,0)
+  sample(rank,2,opaque,.25,0)
+ end
+ for _,s in ipairs({{2912,64},{2974,1},{2948,4},{879,2},{8092,32},{2098,1},{8042,8},{5676,4},{1715,1},
+     {1082,1},{19434,1,.86},{116,16,.42},{678,2},{1752,1},{17364,1},{686,32,.42},{12294,1}}) do
+  sample(s[1],s[2],opaque,s[3] or .02,1)
+  sample(s[1],s[2]==1 and 2 or 1,opaque,s[3] or .02,0)
+ end
+ sample(116,16,opaque,1.2,0)
+ sample(123,2,opaque,.02,0)
+ -- Generated direct spells without a second mechanic all use this path.
+ -- Verify every available rank, including physical abilities and missiles.
+ local checked=0
+ for _,family in ipairs({H.directSpellSchools,H.weaponSpellSchools}) do
+  for spell,school in pairs(family) do
+   if not H.periodicSpells[spell] and not H.areaDamageSpells[spell] and not H.groundDamageSpells[spell]
+       and not H.utilitySpells[spell] and spell~=75 and spell~=5019 then
+    sample(spell,school,opaque,H.projectileSpells[spell] and .35 or .02,1)
+    checked=checked+1
+   end
+  end
+ end
+ assert(checked>139)
+ print('PASS: '..checked..' generated single-target direct and weapon entries with omitted recipients')
+ -- Periodic and channel estimates use their own cadence.
+ for _,effect in ipairs({{589,32},{172,32},{1978,8},{772,1},{703,1}}) do
+  advance(40)
+  local prior=#fontCalls
+  cast(opaque,effect[1]); advance(3)
+  tickHit('target',effect[2]); tickHit('nameplate8',effect[2]); advance(.25)
+  assert(renderedHits(prior)==1,'missing solo periodic estimate '..effect[1])
+ end
+ advance(40)
+ local oldChannel,opening,prior=UnitChannelInfo,now,#fontCalls
+ UnitChannelInfo=function() return nil,nil,nil,opening*1000,(opening+3)*1000,false,false,5144 end
+ event('UNIT_SPELLCAST_SENT','player',opaque,'chan',5144)
+ event('UNIT_SPELLCAST_CHANNEL_START','player','chan',5144)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','chan',5144)
+ advance(.75); tickHit('target',64); advance(.25)
+ assert(renderedHits(prior)==1,'missing solo channel estimate')
+ event('UNIT_SPELLCAST_CHANNEL_STOP','player','chan',5144)
+ advance(.50); tickHit('target',64); advance(.25)
+ assert(renderedHits(prior)==1,'cancelled solo channel still active')
+ UnitChannelInfo=oldChannel
+ for _,total in ipairs({2,3}) do
+  advance(4); prior=#fontCalls
+  for _,spell in ipairs({10947,1309636}) do
+   local id='pair'..spell
+   event('UNIT_SPELLCAST_SENT','player',opaque,id,spell)
+   event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell)
+  end
+  for i=1,total do tickHit('target',32) end
+  advance(.3)
+  assert(renderedHits(prior)==(total==2 and 2 or 0),'two estimates must explain at most two hits')
+ end
+ local before=#fontCalls
+ for _,reason in ipairs({'swap','recycle','no plate','no success','competing','no impact'}) do
+  advance(4)
+  if reason=='no plate' then plates.target=nil end
+  event('UNIT_SPELLCAST_SENT','player',opaque,reason,10934)
+  if reason=='swap' then plates.target=other; event('PLAYER_TARGET_CHANGED') end
+  if reason=='recycle' then event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8') end
+  plates.target=oldPlate
+  if reason~='no success' then event('UNIT_SPELLCAST_SUCCEEDED','player',reason,10934) end
+  if reason~='no impact' then tickHit('target',2) end
+  if reason=='competing' then advance(.02); tickHit('target',2) end
+  advance(.4)
+  assert(renderedHits(before)==0,'unsafe solo estimate '..reason)
+ end
+ local members=1
+ GetNumGroupMembers=function() return members end
+ H.SetDisplayOption('useParty',true); grouped=true; event('GROUP_ROSTER_UPDATE')
+ sample(10934,2,opaque,.11,1)
+ sample(10934,2,opaque,-.07,1)
+ for _,size in ipairs({2,5,0,opaque}) do
+  members=size; event('GROUP_ROSTER_UPDATE')
+  sample(10934,2,opaque,.11,0)
+  sample(10934,2,opaque,-.07,0)
+  sample(10934,2,opaque,.02,1)
+ end
+ -- BRD, Emperor. Two cast successes and both alias pairs share one UI
+ -- frame. A different player's channel tick arrives 76 ms later.
+ local function replayPair(first,second,school,spacing,firstImpact,third,expected,remove)
+  advance(4)
+  local before=#fontCalls
+  local a,b='pair1','pair2'
+  event('UNIT_SPELLCAST_SENT','player',opaque,a,first)
+  event('UNIT_SPELLCAST_SENT','player',opaque,b,second)
+  event('UNIT_SPELLCAST_SUCCEEDED','player',a,first)
+  if spacing>0 then advance(spacing) end
+  event('UNIT_SPELLCAST_SUCCEEDED','player',b,second)
+  if firstImpact>0 then advance(firstImpact) end
+  local function both(unit)
+   tickHit(unit,school)
+   tickHit(unit=='target' and 'nameplate8' or 'target',school)
+  end
+  both('nameplate8')
+  if third then
+   both('target')
+   if third>0 then advance(third) end
+   both('nameplate8')
+  end
+  if remove then
+   plates.target=nil; plates.nameplate8=nil; event('PLAYER_TARGET_CHANGED')
+   event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+  end
+  advance(1)
+  if remove then
+   plates.target=oldPlate; plates.nameplate8=oldPlate; event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  end
+  assert(renderedHits(before)==expected,'same-frame pair '..first..' expected '..expected..' got '..renderedHits(before))
+ end
+ replayPair(10947,1309636,32,0,0,.076,2)
+ replayPair(10947,1309636,32,0,0,.076,0,true) -- restricted final position
+ local oldRestriction,oldCenter=oldPlate.IsAnchoringRestricted,oldPlate.GetCenter
+ oldPlate.IsAnchoringRestricted=function() return false end
+ oldPlate.GetCenter=function() return 410,220 end
+ replayPair(10947,1309636,32,0,0,.076,2,true)
+ oldPlate.IsAnchoringRestricted,oldPlate.GetCenter=oldRestriction,oldCenter
+ replayPair(10947,1309636,32,0,0,0,0)
+ replayPair(10947,1309636,32,0,0,nil,1)
+ replayPair(10947,1309636,32,.02,0,.05,0)
+ replayPair(10947,1309636,32,0,.01,.05,0)
+ replayPair(10947,1309636,4,0,0,.076,0)
+ replayPair(10947,10947,32,0,0,.076,0)
+ replayPair(686,10947,32,0,0,.076,0)
+ replayPair(2948,2136,4,0,0,.076,2)
+ replayPair(10207,10199,4,0,0,.067,2)
+ -- A report between successes could belong to an earlier tick. Do
+ -- not give it priority over another hit from the following frame.
+ advance(4)
+ local early=#fontCalls
+ cast(opaque,10947); tickHit('target',32)
+ event('UNIT_SPELLCAST_SENT','player',opaque,'pair-late',1309636)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','pair-late',1309636)
+ tickHit('target',32); advance(.076); tickHit('target',32); advance(.3)
+ assert(renderedHits(early)==0,'pre-existing candidate given pair priority')
+ grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',oldParty)
+ C_Spell.IsSpellHarmful,GetNumGroupMembers,threat.player.target=oldHarmful,oldMembers,oldThreat
+end
+-- UBRS has a dungeon map and a raid roster. Only the Raid visibility
+-- option controls it. Shared casts must keep all the normal ambiguity checks.
+do
+ local oldInfo,oldCount,oldHarmful=GetInstanceInfo,GetNumGroupMembers,C_Spell.IsSpellHarmful
+ local oldLock,oldTime,oldTicker=InCombatLockdown,GetServerTime,C_Timer.NewTicker
+ local oldParty,oldRaid,oldFallback=GrinHitsCharDB.useParty,GrinHitsCharDB.useRaid,GrinHitsCharDB.nativeFallback
+ local size,kind,map=10,'party',229
+ GetInstanceInfo=function() return nil,kind,1,nil,5,nil,nil,map end
+ GetNumGroupMembers=function() return size end
+ GetServerTime=function() return 1700000000+math.floor(now) end
+ InCombatLockdown=function() return false end
+ C_Timer.NewTicker=function() return {Cancel=function() end} end
+ C_Spell.IsSpellHarmful=function() return true end
+ H.SetDisplayOption('useParty',false); H.SetDisplayOption('useRaid',true)
+ H.SetDisplayOption('nativeFallback',true)
+ grouped=true; raid=true; event('GROUP_ROSTER_UPDATE')
+ assert(H.groupKey=='useRaid' and H.IsActive() and H.UsePartyMatching())
+ for _,s in ipairs({{1082,1},{19434,1,.82},{116,16,.36},{678,2},{8092,32},{1752,1},{17364,1},{686,32,.42},{12294,1}}) do
+  advance(4); local prior=#fontCalls
+  cast(opaque,s[1]); advance(s[3] or .02)
+  tickHit('target',s[2]); tickHit('nameplate8',s[2]); advance(1)
+  assert(not H.usingNativeOutgoing and renderedHits(prior)==1,'lost UBRS cast '..s[1])
+ end
+ advance(4); local before=#fontCalls
+ cast(opaque,5019); advance(.368); tickHit('target',8); advance(.416); tickHit('target',32)
+ advance(.4); assert(renderedHits(before)==0,'Thorns credited to an ambiguous wand shot')
+ advance(4); cast(opaque,10947); advance(.02); tickHit('target',32); tickHit('target',32)
+ advance(.4); assert(renderedHits(before)==0,'accepted two same-school candidates')
+ advance(4); cast(opaque,10947); advance(.11); tickHit('target',32)
+ advance(.4); assert(renderedHits(before)==0,'used the solo window inside UBRS')
+ advance(4); cast(opaque,10894); advance(3); tickHit('nameplate8',32); advance(.3)
+ assert(renderedHits(before)==1,'missing periodic tick in small raid')
+ advance(40); cast(opaque,19434); advance(.15); tickHit('target',1)
+ event('PLAYER_REGEN_ENABLED'); advance(.9)
+ assert(renderedHits(before)==2,'last projectile missing from pull')
+ advance(.15)
+ -- The first unconfirmed tick can arrive a little late. An incidental
+ -- same-school effect 148 ms beyond the predicted time is too uncertain.
+ for _,delay in ipairs({.09,.148}) do
+  advance(40); local prior=#fontCalls
+  cast(opaque,172); advance(3+delay); tickHit('target',32); advance(.25)
+  assert(renderedHits(prior)==(delay==.09 and 1 or 0),'raid first-tick timing')
+ end
+ advance(40)
+ H.SetDisplayOption('useRaid',false); assert(not H.IsActive())
+ before=#fontCalls; cast(opaque,10947); tickHit('target'); advance(.4)
+ assert(renderedHits(before)==0,'raid visibility bypassed')
+ H.SetDisplayOption('useRaid',true)
+ event('UNIT_SPELLCAST_SENT','player',opaque,'resize',10947)
+ size=11; event('GROUP_ROSTER_UPDATE')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','resize',10947); tickHit('target'); advance(.3)
+ assert(renderedHits(before)==0 and not H.UsePartyMatching(),'stale hypothesis after roster change')
+ for _,test in ipairs({{11,'party',229},{opaque,'party',229},{0,'party',229},{1,'party',229},
+   {10,'raid',409},{10,'none',0},{10,opaque,229},{10,'party',opaque}}) do
+  size,kind,map=test[1],test[2],test[3]; event('GROUP_ROSTER_UPDATE')
+  assert(not H.UsePartyMatching())
+  cast(opaque,10947); tickHit('target'); advance(.4)
+  assert(H.usingNativeOutgoing and renderedHits(before)==0,'unsupported raid must retain fallback')
+  event('PLAYER_REGEN_ENABLED')
+ end
+ size,kind,map=10,'raid',229; event('GROUP_ROSTER_UPDATE')
+ assert(H.UsePartyMatching() and H.groupKey=='useRaid')
+ kind,map='party',329; event('GROUP_ROSTER_UPDATE')
+ assert(H.UsePartyMatching() and H.dungeonRaidID==329)
+ advance(4); cast(opaque,10947); advance(.02); tickHit('target'); advance(.2)
+ assert(renderedHits(before)==1 and not H.usingNativeOutgoing)
+ raid=false; grouped=false; event('GROUP_ROSTER_UPDATE')
+ H.SetDisplayOption('useParty',oldParty); H.SetDisplayOption('useRaid',oldRaid)
+ H.SetDisplayOption('nativeFallback',oldFallback)
+ GetInstanceInfo,GetNumGroupMembers,C_Spell.IsSpellHarmful=oldInfo,oldCount,oldHarmful
+ InCombatLockdown,GetServerTime,C_Timer.NewTicker=oldLock,oldTime,oldTicker
+end
 -- Dungeon Pain: the sent target may be unavailable. Read the actual player's
 -- aura only when public and leave crowded/secret tick windows empty.
 do
@@ -1457,18 +1736,34 @@ do
  assert(not H.usingNativeOutgoing and renderedHits(before)==1,'named Pain should wait for the first tick')
  advance(2.7); tickHit('target'); tickHit('nameplate8'); advance(.3)
  assert(renderedHits(before)==2,'named group Pain must still work without public aura data')
+ -- The second cast comes 1.3 seconds before a tick on the first plate.
+ advance(1.4); plates.target=other; event('PLAYER_TARGET_CHANGED')
+ cast(opaque,10894)
+ assert(not H.usingNativeOutgoing,'new party Pain must not cancel the first mob')
+ advance(1.3); tickHit('nameplate8'); advance(.3)
+ advance(1.4); tickHit('target'); tickHit('nameplate7'); advance(.16)
+ assert(renderedHits(before)==4,'both mobs must retain independent schedules')
+ cast(opaque,123); assert(not H.usingNativeOutgoing,'keep active ticks across an unbound spell')
+ advance(1.14); tickHit('nameplate8'); advance(.3)
+ assert(renderedHits(before)==5,'a different cast erased the previous mob')
+ advance(25); plates.target=oldPlate; event('PLAYER_TARGET_CHANGED')
+ -- Unknown recipient and no continuous selection must still fall back.
  event('UNIT_SPELLCAST_SENT','player',opaque,'unbound',10894)
+ event('PLAYER_TARGET_CHANGED')
  event('UNIT_SPELLCAST_SUCCEEDED','player','unbound',10894)
  assert(H.usingNativeOutgoing,'unbound Pain should honor the chosen native fallback')
+ previousReads=reads
+ event('UNIT_AURA','target')
+ assert(H.usingNativeOutgoing and reads==previousReads,'restricted aura lookup must be skipped')
  restricted=false
  aura={spellId=10894,sourceUnit='party2',duration=18,expirationTime=now+18,timeMod=1}
  event('UNIT_AURA','target'); assert(H.usingNativeOutgoing)
  aura.sourceUnit='player'; aura.expirationTime=now+12
- event('UNIT_AURA','target'); assert(H.usingNativeOutgoing,'old aura cannot confirm a new cast')
+ event('UNIT_AURA','target'); assert(H.usingNativeOutgoing,'an old aura cannot confirm a new cast')
  aura.expirationTime=now+18
  event('UNIT_AURA','target'); assert(not H.usingNativeOutgoing)
  advance(3); tickHit('target'); tickHit('nameplate8'); advance(.3)
- assert(renderedHits(before)==3,'owned fresh aura should recover one tick across aliases')
+ assert(renderedHits(before)==6,'recovered periodic tick should render once across aliases')
  H.SetDisplayOption('nativeFallback',oldFallback)
  grouped=false; event('GROUP_ROSTER_UPDATE')
  C_Secrets,C_UnitAuras,canaccesstable=oldSecrets,oldAuras,oldAccess
@@ -1557,6 +1852,155 @@ counts(function() cast('Wolf',123); hit('WOUND',secret) end,1)
 -- then impact events from both aliases. Verify both fallback preferences.
 local fight=true
 function InCombatLockdown() return fight end
+do
+ local oldSecret=issecretvalue
+ issecretvalue=function(v) return rawequal(v,opaque) or oldSecret(v) end
+ local oldHarmful=C_Spell.IsSpellHarmful
+ C_Spell.IsSpellHarmful=function() return true end
+ C_Timer.After=queueTimer
+ H.SetDisplayOption('nativeFallback',true)
+ advance(3)
+ local before=#fontCalls
+ for _,spell in ipairs({10953,453,15286,8955,14323,2637,5116,118,853,15487,2070,370,702,676}) do
+  cast(secret,spell); assert(not H.usingNativeOutgoing,'utility spell switched on native damage')
+ end
+ -- Stratholme: SENT and SUCCEEDED with no usable CHANNEL_START. The public
+ -- bar becomes available next frame. Exercise all targeted channel ranks.
+ do
+  local saved,checked=UnitChannelInfo,{}
+  local n=0
+  for spell,rule in pairs(H.periodicSpells) do
+   if rule.channel and not rule.auraOnly and not H.areaDamageSpells[spell]
+       and not H.groundDamageSpells[spell] and not H.utilitySpells[spell] then
+    advance(20)
+    local opening,prior,id=now,#fontCalls,'recovered-'..spell
+    UnitChannelInfo=function() end
+    event('UNIT_SPELLCAST_SENT','player',secret,id,spell)
+    event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell,813)
+    UnitChannelInfo=function(unit)
+     assert(unit=='player')
+     return nil,nil,nil,opening*1000,(opening+rule.duration)*1000,false,false,spell,nil,nil,813
+    end
+    advance(rule.period-.10); tickHit('target',rule.school)
+    advance(.10); tickHit('target',rule.school==32 and 64 or 32)
+    tickHit('target',rule.school); tickHit('nameplate8',rule.school)
+    advance(.16)
+    assert(renderedHits(prior)==1,'missing or duplicate recovered channel '..spell)
+    event('UNIT_SPELLCAST_CHANNEL_STOP','player',id,spell,nil,813)
+    advance(rule.period-.16); tickHit('target',rule.school); advance(.2)
+    assert(renderedHits(prior)==1,'continued after interrupt '..spell)
+    n=n+1; checked[spell]=true
+   end
+  end
+  assert(checked[18807] and checked[15407] and checked[5144] and checked[689] and checked[1120])
+  print('PASS: '..n..' generated targeted channel entries with missing START')
+  UnitChannelInfo=saved
+ end
+ -- The same party matcher is exercised through real spell IDs for all nine
+ -- classes. Every example includes a wrong-school event and alias reports.
+ local unpack=unpack or table.unpack
+ for _,test in ipairs({
+  {'Druid',1082,1}, {'Hunter',19434,1,.42}, {'Mage',116,16,.42},
+  {'Paladin',678,2}, {'Priest',8092,32}, {'Rogue',1752,1},
+  {'Shaman',17364,1}, {'Warlock',686,32,.42}, {'Warrior',12294,1},
+  {'Hunter',437123,1,.42}, {'Hunter',20900,1,.9}, {'Paladin',24275,2,.42}, {'Shaman',408507,4},
+ }) do
+  local class,spell,school,travel=unpack(test)
+  local function start()
+   advance(1); cast(secret,spell)
+   assert(not H.usingNativeOutgoing,class..' fallback on '..spell)
+   advance(travel or .015)
+  end
+  local count=#fontCalls
+  start(); tickHit('target',64); tickHit('target',school); tickHit('nameplate8',school); advance(.72)
+  assert(renderedHits(count)==1,class..' missing or duplicate '..spell)
+  start(); tickHit('target',school); advance(.02); tickHit('target',school); advance(.72)
+  assert(renderedHits(count)==1,class..' accepted competing '..spell)
+  start(); tickHit('target',opaque); advance(.72)
+  assert(renderedHits(count)==1,class..' accepted an unreadable school '..spell)
+  if not travel then
+   start(); advance(.38); tickHit('target',school); advance(.72)
+   assert(renderedHits(count)==1,class..' melee/instant got a projectile window')
+  end
+ end
+ for _,recipient in ipairs({'Wolf',secret}) do
+  advance(1); local count=#fontCalls
+  cast(recipient,20900); advance(.86); tickHit('target',1); advance(.2)
+  assert(renderedHits(count)==1,'lost a late Aimed Shot')
+  advance(1); cast(recipient,20900); advance(.25); tickHit('target',1)
+  advance(.6); tickHit('target',1); advance(.2)
+  assert(renderedHits(count)==1,'two physical candidates are ambiguous')
+  advance(1); cast(recipient,20900); advance(1); tickHit('target',1); advance(.2)
+  assert(renderedHits(count)==1,'Aimed Shot matched a stale hit')
+ end
+ -- Delay periodic damage until the projectile lands. At cast time plus a
+ -- period, someone else's hit must not match. Then deliver a genuine tick.
+ for _,test in ipairs({{133,4,2},{11366,4,3},{401502,16,3}}) do
+  local spell,school,period=unpack(test)
+  advance(1); local count=#fontCalls
+  cast(secret,spell); advance(.42); tickHit('target',school); advance(period-.42)
+  tickHit('target',school); advance(.3)
+  assert(renderedHits(count)==1,'incorrect cast-based tick for '..spell)
+  advance(.12); tickHit('target',school); tickHit('nameplate8',school); advance(.3)
+  assert(renderedHits(count)==2,'lost the first tick after impact for '..spell)
+  event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+ end
+ -- Exercise every generated weapon rank through the actual party event path.
+ -- Mocked successful casts check dispatch only, not in-game spell availability.
+ for spell,school in pairs(H.weaponSpellSchools) do
+  advance(1); local count=#fontCalls; cast(secret,spell)
+  advance(H.projectileSpells[spell] and .42 or .02); tickHit('target',school); advance(.72)
+  assert(renderedHits(count)==1 and not H.usingNativeOutgoing,'weapon match failed '..spell)
+  if H.periodicSpells[spell] then
+   event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  end
+ end
+ for spell in pairs(H.utilitySpells) do
+  advance(.4); local count=#fontCalls; cast(secret,spell); tickHit('target',1); advance(.7)
+  assert(renderedHits(count)==0 and not H.usingNativeOutgoing,'utility matched a hit '..spell)
+ end
+ advance(1); cast(secret,78); assert(H.usingNativeOutgoing,'weapon-dependent school guessed')
+ event('PLAYER_REGEN_ENABLED'); advance(1)
+ before=#fontCalls
+ tickHit('target'); advance(.3); assert(renderedHits(before)==0)
+ advance(1); ranged(); advance(.351); tickHit('target'); tickHit('nameplate8'); advance(.5)
+ assert(renderedHits(before)==1,'LBRS ranged impact at 351ms was dropped or doubled')
+ advance(1); ranged(); advance(.351); tickHit('target'); advance(.1); tickHit('target'); advance(.6)
+ assert(renderedHits(before)==1,'two delayed weapon candidates were ambiguous')
+ advance(1); swing(); advance(.351); tickHit('target'); advance(.5)
+ assert(renderedHits(before)==1,'melee cannot use ranged timing')
+ advance(1); cast(secret,10947); tickHit('target',4); tickHit('target'); tickHit('nameplate8'); advance(.2)
+ assert(renderedHits(before)==2,'only the shadow impact on the selected plate matches')
+ advance(1); cast(secret,10947); tickHit('target',opaque); advance(.2)
+ advance(1); cast(secret,10947); tickHit('target'); advance(.06); tickHit('target'); advance(.2)
+ advance(1); cast(secret,10947); advance(.2); tickHit('target'); advance(.2)
+ assert(renderedHits(before)==2,'reject missing school, ambiguous or late shadow impacts')
+ advance(1)
+ event('UNIT_SPELLCAST_SENT','player',secret,'one',10947)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','one',10947)
+ event('UNIT_SPELLCAST_SENT','player',secret,'two',1309636)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','two',1309636)
+ tickHit('target'); tickHit('nameplate8'); tickHit('target'); tickHit('nameplate8'); advance(.3)
+ assert(renderedHits(before)==4,'two successes and two same-batch impacts')
+ for _,test in ipairs({{116,16},{5176,8},{686,32},{403,8},{3044,64}}) do
+  advance(1); cast(secret,test[1]); advance(.42); tickHit('target',test[2]); advance(.4)
+ end
+ assert(renderedHits(before)==9,'other classes need time for projectile travel')
+ advance(1); cast(secret,5019); ranged(); advance(.351); tickHit('target',32); advance(.4)
+ assert(renderedHits(before)==10 and not H.usingNativeOutgoing,'an unnamed Shoot and swing are one action')
+ advance(1); tickHit('target',opaque); tickHit('target',opaque); cast(secret,10947)
+ assert(H.usingNativeOutgoing,'repeated unavailable schools require fallback')
+ tickHit('target',32); cast(secret,10947); assert(not H.usingNativeOutgoing)
+ advance(.01); tickHit('target'); advance(.2)
+ assert(renderedHits(before)==11,'readable school should restore estimates on next cast')
+ advance(1); event('UNIT_SPELLCAST_SENT','player',secret,'reuse',10947)
+ event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+ event('UNIT_SPELLCAST_SUCCEEDED','player','reuse',10947); tickHit('target'); advance(.3)
+ assert(H.usingNativeOutgoing and renderedHits(before)==11,'recycled plate cannot confirm the cast')
+ event('PLAYER_REGEN_ENABLED')
+ C_Timer.After=originalAfter; C_Spell.IsSpellHarmful=oldHarmful
+ issecretvalue=oldSecret
+end
 H.SetDisplayOption('nativeFallback',false)
 counts(function() cast(secret,123); hit() end,0)
 assert(not H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='0')
@@ -1573,10 +2017,40 @@ counts(function() cast(secret,123); hit(); plateHit() end,0)
 assert(H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='1' and values[periodic]=='1')
 counts(function() event('UNIT_COMBAT','player','WOUND','',67,1) end,1)
 counts(function() swing(); hit() end,1)
-assert(not H.usingNativeOutgoing)
+assert(not H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='0')
+-- A queued next action must survive an intervening switch to native damage.
+counts(function()
+ event('UNIT_SPELLCAST_SENT','player',secret,'unclear',123)
+ event('UNIT_SPELLCAST_SENT','player','Wolf','queued',123)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','unclear',123); assert(H.usingNativeOutgoing)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','queued',123); hit()
+end,1)
+-- Channels may start before SUCCEEDED. Observe the real player bar and
+-- require the original named target, including on the way out of fallback.
+do
+ local harmfulFn,channelFn=C_Spell.IsSpellHarmful,UnitChannelInfo
+ C_Timer.After=queueTimer
+ C_Spell.IsSpellHarmful=function(id) return id==5144 or harmfulFn(id) end
+ cast(secret,123); assert(H.usingNativeOutgoing)
+ local opening=now
+ UnitChannelInfo=function() return 'Arcane Missiles',nil,nil,opening*1000,(opening+3)*1000,false,false,5144 end
+ event('UNIT_SPELLCAST_SENT','player','Wolf','arcane',5144)
+ event('UNIT_SPELLCAST_CHANNEL_START','player','different-cast-id',5144); assert(H.usingNativeOutgoing)
+ event('UNIT_SPELLCAST_CHANNEL_START','player','arcane',5144); assert(not H.usingNativeOutgoing)
+ event('UNIT_SPELLCAST_SUCCEEDED','player','arcane',5144)
+ local before=#fontCalls
+ advance(.75); event('UNIT_COMBAT','target','WOUND','',172,64); advance(.3)
+ assert(#fontCalls-before==1,'confirmed channel should resume and deliver the first tick')
+ event('UNIT_SPELLCAST_CHANNEL_STOP','player','arcane',5144)
+ C_Spell.IsSpellHarmful,UnitChannelInfo=harmfulFn,channelFn
+ C_Timer.After=originalAfter
+end
 counts(function() cast(secret,123); hit() end,0)
+assert(H.usingNativeOutgoing)
 counts(function() cast('Wolf',123); hit() end,1)
+assert(not H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='0')
 counts(function() cast(secret,123); hit() end,0)
+assert(H.usingNativeOutgoing)
 event('PLAYER_REGEN_ENABLED')
 assert(not H.usingNativeOutgoing and values.floatingCombatTextCombatDamage_v2=='0' and values[periodic]=='0')
 counts(function() cast('Wolf',123); hit() end,1)

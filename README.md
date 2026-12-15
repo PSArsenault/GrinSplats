@@ -18,13 +18,15 @@ Damage and healing each have their own critical border width (Thin, Medium or Th
 
 ## Visibility
 
-Settings opens on **General**, where you can choose solo, party and raid independently. Enemy and friendly hits follow visible nameplates. Incoming hits and heals can appear on your portrait or personal nameplate. For healing-only feedback, clear **Show damage** in **Damage** and leave **Show healing** enabled in **Healing**. The damage switch also controls missed and avoided attacks.
+In **General → Visibility**, choose damage and healing independently for **Enemies**, **Friendly units** and **My character**. For example, you can show only damage on enemy nameplates, only healing on friendly nameplates and both on your portrait or personal nameplate. Profiles remember the six choices. The **Damage** and **Healing** tabs still have global switches. Turning off damage also hides missed and avoided attacks.
+
+Use the **Solo**, **Party** and **Raid** switches to choose where GrinSplats runs. A dungeon group using a raid roster follows the Raid switch.
 
 The preview stays on the right across all settings tabs. Select **Damage**, **Healing**, or **Both**, then enable either or both preview loops. **Static test** plays in the settings panel. **Nameplates and portrait** uses visible units and your chosen self anchor. Occasional five-hit bursts show how a larger incoming number replaces the smallest of four visible hits. Closing settings stops both tests.
 
 In **Position**, select **Enemy**, **Friendly**, or **Self**. Move **X** right or **Y** up with positive values. The self adjustment applies to both the portrait and personal nameplate. **Reset position** restores the selected group's original placement.
 
-**Only my outgoing damage** is experimental. Forever reports the recipient of a hit. The addon matches swings, harmful casts, and Shadow Word: Pain ticks to your actions. Simultaneous attacks on shared targets can be missed or misattributed. Final hits can finish fading at the last readable nameplate position when the client allows it.
+**Only my outgoing damage** is experimental and off by default. Forever can report a hit without identifying the attacker. GrinSplats compares the target, spell school and timing with your swings, casts and periodic effects. It can also check your cast bar for a missed channel start. Unreadable timing and simultaneous attacks on shared targets can cause missed or misattributed hits. Enable **Use Blizzard damage as a fallback in groups** if you want the game's numbers when tracking is lost. Final hits can finish fading at the last readable nameplate position when the client allows it.
 
 ## Profiles
 

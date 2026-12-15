@@ -3,6 +3,23 @@ local lanes,unlocked={},false
 local defaults={enabled=true,player=true,target='all',friendly=true,selfAnchor='portrait',healing=true,scale=1,largeCrits=false,critScale=1.3,plateOffset=-32,style='Splat',schoolColors=false,otherFights=false,
     useSolo=true,useParty=false,useRaid=false,personalOnly=false,zeroAvoids=false,keepScrollingText=false,damage=true,nativeFallback=true,
     healStyle='Heal',useHealColor=true,useCritBorder=true,critThickness=1,healCritThickness=1}
+H.unitVisibility={
+    enemy={damage='enemyDamage',healing='enemyHealing'},
+    friendly={damage='friendlyDamage',healing='friendlyHealing'},
+    self={damage='selfDamage',healing='selfHealing'},
+}
+for _,keys in pairs(H.unitVisibility) do
+    defaults[keys.damage],defaults[keys.healing]=true,true
+end
+local function visibleType(group,kind)
+    local db=GrinHitsCharDB
+    local key=kind=='heal' and 'healing' or 'damage'
+    if not db[key] then return false end
+    if group then return db[H.unitVisibility[group][key]] end
+    return (db.player and db[H.unitVisibility.self[key]])
+        or (db.target~='off' and db[H.unitVisibility.enemy[key]])
+        or (db.friendly and db[H.unitVisibility.friendly[key]])
+end
 local neutralHeal={.56,.56,.56}
 local colors={hit={.62,.045,.04},avoid={.08,.25,.72},heal={.55,.18,.72}}
 H.schools={
@@ -367,7 +384,8 @@ local function createLane(unit,x,y,title,fixedAnchor)
     lanes[unit]=lane
 end
 local function show(unit,kind,amount,crit,preview,schoolMask,personalHit,alreadyPlaced,group)
-    if (kind=='heal' and not GrinHitsCharDB.healing) or (kind~='heal' and not GrinHitsCharDB.damage) then return 'hidden type' end
+    group=personalHit and 'enemy' or group
+    if not visibleType(group,kind) then return 'hidden type' end
     local lane=lanes[unit]; if not lane then return 'no lane' end
     -- Preserve a finishing target splat when the player immediately hits the
     -- next mob. Reuse at most four spare lanes across rapid target changes.
@@ -380,7 +398,7 @@ local function show(unit,kind,amount,crit,preview,schoolMask,personalHit,already
         else createLane(unit,0,0,'') end
         lanes[spare],lane=lane,lanes[unit]
     end
-    if not alreadyPlaced and not anchor(lane,preview,personalHit and 'enemy' or group) then return 'no visible anchor' end
+    if not alreadyPlaced and not anchor(lane,preview,group) then return 'no visible anchor' end
     local index=H.ChooseSlot(lane.slots,amount,GetTime(),lane.next)
     if not index then return 'four larger hits visible' end
     local s=lane.slots[index]; lane.next=index%4+1
@@ -673,9 +691,15 @@ end
 -- UNIT_COMBAT has no attacker. Keep only the two latest target impacts and
 -- accept an isolated impact near one observable player action, in either order.
 local matchWindow=.15
+local estimatedWindow=.08
+local estimatedLead=.055
+local partySpellWindow=.65
+-- Recorded ranged ability impacts arrived up to 900 ms after cast success.
+-- Keep their wider deadline separate from melee, instant spells and autos.
+local partyShotWindow=.95
 local soloProjectileWindow=2.25
 local maxSoloRangedWindow=3
-local latestHit,previousHitAt,lastActionAt,pending,departing
+local latestHit,previousHitAt,previousSchool,lastActionAt,pending,departing
 local areaCast,lastAreaAction,groundField
 -- SENT and SUCCEEDED can interleave when the player queues a second spell.
 local sentCasts={}
@@ -695,16 +719,20 @@ end
 local function forgetSentPlate(unit,plate)
     for i=#sentCasts,1,-1 do
         local entry=sentCasts[i]
+        if (unit and entry.observedToken==unit) or (plate and entry.observed==plate) then
+            entry.observed,entry.observedToken=nil,nil
+        end
         if (unit and entry.token==unit) or (plate and entry.plate==plate) then table.remove(sentCasts,i) end
     end
 end
 local aliasTime,aliasPlate,targetReports,plateReports
-local function clearMatches(keepDeparting)
+local function clearMatches(keepDeparting,keepSentCasts)
     if not keepDeparting then
-        departing=nil; aliasTime=nil; aliasPlate=nil; sentCasts={}
+        departing=nil; aliasTime=nil; aliasPlate=nil
+        if not keepSentCasts then sentCasts={} end
         areaCast,lastAreaAction,groundField=nil,nil,nil
     end
-    latestHit,previousHitAt,lastActionAt,pending=nil,nil,nil,nil
+    latestHit,previousHitAt,previousSchool,lastActionAt,pending=nil,nil,nil,nil,nil
 end
 local function showFinalAtPosition(hit,lane)
     if not lane then
@@ -752,9 +780,10 @@ local function renderPersonalHit(hit,removed,finalLane)
         return showFinalAtPosition(hit,finalLane)
     end
 end
+local periodic=H.NewPeriodicTracker(plateUnit,samplePosition,renderPersonalHit)
 local function confirmCandidate(match,removed,finish)
     if pending~=match and departing~=match then return end
-    if match.count==0 or match.count>(match.limit or 1) then return end
+    if match.ambiguous or match.count==0 or match.count>(match.limit or 1) then return end
     -- Solo casts can finish together while their projectiles land apart. Flush
     -- observed hits promptly, retaining only the unused confirmed cast slots.
     local waiting=match.combo and (match.limit or 1)>match.count
@@ -764,6 +793,9 @@ local function confirmCandidate(match,removed,finish)
         if departing==match then departing=nil end
     end
     local rendered=match.rendered or 0
+    if rendered==0 and not removed and not match.combo and H.projectileSpells[match.spell] then
+        periodic:Land(match.plate,match.spell,match.castID,match.hit)
+    end
     local finalLane
     if rendered<1 then finalLane=renderPersonalHit(match.hit,removed) end
     if match.extraHits then
@@ -774,7 +806,6 @@ local function confirmCandidate(match,removed,finish)
     match.rendered=match.count
 end
 
-local periodic=H.NewPeriodicTracker(plateUnit,samplePosition,renderPersonalHit)
 local function directAreaSchool(spell)
     return spell and H.areaDamageSpells and H.areaDamageSpells[spell]
 end
@@ -917,12 +948,38 @@ local function groundPulse(school)
     end
     return field.window or false
 end
+local function directNonProjectile(spell)
+    return H.directSpellSchools[spell] and not H.projectileSpells[spell]
+        and not H.periodicSpells[spell] and not H.weaponSpellSchools[spell] and not isAreaSpell(spell)
+end
 local function addCandidate(match,hit)
     -- A readable hit of a different school cannot explain this direct spell.
     -- Keep unknown schools ambiguous and keep weapon swings school-agnostic.
     local school=hit.school
+    if match.estimated or match.weaponProjectile then
+        if hit.at<match.at-match.lead then
+            return
+        end
+        if not H.SchoolMatches(match.expectedSchool,school) then
+            return
+        end
+    end
+    local late=match.partySpell and hit.at-match.at>matchWindow
+    if late and ((not match.expectedSchool and not match.rangedAuto) or hit.kind~='hit' or type(school)~='number'
+        or school<1 or school>127 or school%1~=0) then
+        match.ambiguous=true
+        return
+    end
     if match.expectedSchool and hit.kind=='hit' and type(school)=='number' and school>=1 and school<=127
         and not H.SchoolMatches(match.expectedSchool,school) then
+        return
+    end
+    -- Both successes must precede both matching reports in a single
+    -- frame. A third hit in that frame still invalidates the whole pair.
+    if match.sameFrameCasts and match.count==2 and hit.at>match.at
+        and match.hit and match.hit.at==match.at and match.hit.kind=='hit'
+        and match.extraHits and match.extraHits[1].at==match.at and match.extraHits[1].kind=='hit'
+        and hit.kind=='hit' then
         return
     end
     match.count=match.count+1
@@ -937,7 +994,14 @@ local function addCandidate(match,hit)
     -- casts keep their original projectile deadline for later observed hits.
     local settle=match.combo and matchWindow or 0
     if match.combo and (match.limit or 1)==1 then match.expires=math.min(match.expires,hit.at+settle) end
-    C_Timer.After(settle,function() confirmCandidate(match) end)
+    if late or match.estimated or match.weaponProjectile or (match.rangedAuto and match.partySpell) then
+        settle=math.max(0,match.expires-GetTime())
+    end
+    local deadline=match.expires
+    C_Timer.After(settle,function()
+        if match.estimated and deadline~=match.expires then return end
+        confirmCandidate(match)
+    end)
 end
 local function recordImpact(unit,kind,amount,crit,school,plate,match)
     if not plate then return end
@@ -956,6 +1020,7 @@ local function recordImpact(unit,kind,amount,crit,school,plate,match)
         end
     end
     previousHitAt=latestHit and latestHit.at
+    previousSchool=latestHit and latestHit.school
     local token=unit
     if unit=='target' then token=plateUnit(plate) or (match and match.token) end
     latestHit={at=now,kind=kind,amount=amount,crit=crit,school=school,plate=plate,
@@ -969,7 +1034,7 @@ local function recordImpact(unit,kind,amount,crit,school,plate,match)
         addCandidate(match,latestHit)
     end
 end
-local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expectedSchool)
+local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expectedSchool,estimated,spell)
     local now=GetTime()
     local pulse=groundField and groundField.window
     local token=pulse and plateUnit(plate)
@@ -979,11 +1044,25 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expe
     end
     local previous=pending
     local solo=H.groupKey=='useSolo'
-    local window=solo and projectileWindow or matchWindow
+    local partySpell=H.UsePartyMatching() and (rangedAuto or (source=='cast' and expectedSchool))
+    local weaponProjectile=(partySpell or estimated) and H.weaponSpellSchools[spell] and H.projectileSpells[spell] and not rangedAuto
+    local window=solo and projectileWindow or (partySpell and partySpellWindow or matchWindow)
+    local lead=estimatedLead
+    -- In a dungeon raid a wand can land after another player's effect.
+    -- Leave room for competing impacts before attributing an untyped shot.
+    if weaponProjectile or (rangedAuto and H.dungeonRaidID) then window=partyShotWindow
+    elseif estimated and H.projectileSpells[spell] then window=partySpellWindow
+    elseif estimated then
+        -- One visible player action plus one compatible impact in either
+        -- event order. Never extend the timing tolerance for a shared party.
+        if solo or (H.groupKey=='useParty' and H.GroupSize()==1) then window,lead=matchWindow,matchWindow
+        else window=estimatedWindow end
+    end
     -- Shoot can emit both a ranged swing and an auto-attack cast in one frame.
     -- In groups, require the client to identify both as ranged auto-attacks.
     if previous and previous.plate==plate and previous.at==now and previous.source~=source
-        and previous.source~='paired' and (solo or (previous.rangedAuto and rangedAuto)) then
+        and previous.source~='paired' and not estimated and not previous.estimated
+        and (solo or (previous.rangedAuto and rangedAuto)) then
         previous.expectedSchool=nil
         previous.source='paired'
         previous.expires=math.max(previous.expires,now+window)
@@ -996,12 +1075,29 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expe
         and previous.count<=(previous.limit or 1) then
         local ids=previous.castIDs or {[previous.castID]=true}
         if ids[castID] then return end
+        if previous.estimated or estimated then
+            -- Mind Blast followed immediately by Death can land in one batch.
+            -- Never loosen the school check to merge a speculative pair.
+            if not (previous.estimated and estimated and previous.expectedSchool==expectedSchool
+                and previous.spell~=spell and not previous.combo and now<=previous.expires) then
+                previous.ambiguous=true
+                return
+            end
+            previous.sameFrameCasts=previous.partySpell and partySpell and previous.at==now
+                and previous.count==0 and not previous.ambiguous
+                and previous.token and previous.token==plateUnit(plate)
+                and directNonProjectile(previous.spell) and directNonProjectile(spell)
+            previous.limit,previous.expires=2,math.max(previous.expires,now+window)
+            -- A previous timer may have been scheduled before the second
+            -- successful cast. Settle the pair even if only one impact arrives.
+            C_Timer.After(previous.expires-now,function() confirmCandidate(previous) end)
+        end
         previous.castIDs=ids
         if previous.expectedSchool~=expectedSchool then previous.expectedSchool=nil end
         previous.combo=true
         ids[castID]=true
         -- On a shared target a burst of multiple impacts remains ambiguous.
-        if solo then previous.limit=math.min(4,(previous.limit or 1)+1) end
+        if solo and not previous.estimated then previous.limit=math.min(4,(previous.limit or 1)+1) end
         lastActionAt=now
         return
     end
@@ -1012,20 +1108,27 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,castID,expe
     -- The new action is too late to explain the prior impact. Finish that
     -- hit before replacing its pending record, even if its timer has not run.
     if solo and previous and previous.count>0 then confirmCandidate(previous,nil,true) end
-    local match={count=0,plate=plate,token=plateUnit(plate),position=samplePosition(plate),
-        expires=now+window,at=now,source=source,rangedAuto=rangedAuto,castID=castID,expectedSchool=expectedSchool}
+    local match={count=0,plate=plate,token=plateUnit(plate),position=samplePosition(plate),estimated=estimated,spell=spell,
+        partySpell=partySpell,weaponProjectile=weaponProjectile,expires=now+window,at=now,source=source,
+        rangedAuto=rangedAuto,castID=castID,expectedSchool=expectedSchool,lead=lead}
     if previous and previous.count==0 then match.blockedUntil=previous.expires end
     pending=match
-    if latestHit and not latestHit.used and latestHit.plate==plate and now-latestHit.at<=matchWindow then
+    if not weaponProjectile and latestHit and not latestHit.used and latestHit.plate==plate and now-latestHit.at<=matchWindow then
         latestHit.used=true
-        if previousHitAt and now-previousHitAt<=matchWindow then
+        local competing=previousHitAt and now-previousHitAt<=matchWindow
+        if estimated then
+            competing=competing and now-previousHitAt<=lead
+                and H.SchoolMatches(expectedSchool,previousSchool) and H.SchoolMatches(expectedSchool,latestHit.school)
+        end
+        if competing then
             match.count=2
+            match.ambiguous=true
         else
             addCandidate(match,latestHit)
         end
     end
     -- A same-frame cast can extend a solo swing's window after this timer is set.
-    C_Timer.After((solo and maxSoloRangedWindow or matchWindow)+2*matchWindow,function()
+    C_Timer.After((solo and maxSoloRangedWindow or (estimated and partyShotWindow or window))+2*matchWindow,function()
         if pending==match then
             confirmCandidate(match,nil,true)
             pending=nil
@@ -1049,20 +1152,45 @@ local function namedCastPlate(name,selected)
     return found
 end
 local fallbackDot
+local unknownSchools=0
+local function recoverOutgoing()
+    if H.SetNativeOutgoing(false) then return false end
+    fallbackDot=nil
+    return true
+end
 local function recoverPeriodicTarget()
-    if not H.usingNativeOutgoing or not fallbackDot then return end
-    local elapsed=GetTime()-fallbackDot.at
-    if elapsed>1 then fallbackDot=nil; return end
+    if not H.usingNativeOutgoing or not fallbackDot or unknownSchools>=2 then return end
+    if GetTime()-fallbackDot.at>1 then fallbackDot=nil; return end
     local plate=eligible('target')=='enemy' and getPlate('target')
     if plate and periodic:BindRecentOwnedAura('target',plate,fallbackDot.spell,fallbackDot.at) then
-        fallbackDot=nil
-        H.SetNativeOutgoing(false)
+        recoverOutgoing()
     end
 end
+local function stillBound(cast,selected)
+    return cast and cast.plate and (selected==cast.plate or (cast.token and getPlate(cast.token)==cast.plate))
+end
+-- Only a hypothesis. The selected hostile plate must survive from SENT
+-- through the action, and the actual impact must independently match it.
+local function selectedCandidate(cast,selected)
+    return unknownSchools<2 and cast and selected and selected==cast.observed and cast.observedToken
+        and getPlate(cast.observedToken)==selected and plateUnit(selected)==cast.observedToken
+end
+local function rangedSpell(spell)
+    return spell==5019 or spell==75 or (C_Spell and C_Spell.IsRangedAutoAttackSpell
+        and H.Plain(C_Spell.IsRangedAutoAttackSpell(spell))==true)
+end
 local function personalAction(event,unitOrDuration,a,b,c)
-    if not GrinHitsCharDB.damage or not GrinHitsCharDB.personalOnly then return end
+    if not visibleType('enemy','hit') or not GrinHitsCharDB.personalOnly then return end
     if not H.IsActive() or GrinHitsCharDB.target=='off' then return end
-    if event=='UNIT_SPELLCAST_SUCCEEDED' and H.Plain(unitOrDuration)=='player' and type(H.Plain(b))=='number' then
+    if event~='PLAYER_SWING' then
+        if H.Plain(unitOrDuration)~='player' then return end
+        local spell
+        if event=='UNIT_SPELLCAST_SENT' then spell=H.Plain(c) else spell=H.Plain(b) end
+        if H.utilitySpells[spell] then
+            return
+        end
+    end
+    if event=='UNIT_SPELLCAST_SUCCEEDED' and type(H.Plain(b))=='number' then
         if not groundRule(H.Plain(b)) then periodic:Remember(H.Plain(b)) end
     end
     local plate=eligible('target')=='enemy' and getPlate('target') or nil
@@ -1074,12 +1202,11 @@ local function personalAction(event,unitOrDuration,a,b,c)
             if H.Plain(a)==2 then -- PlayerSwingType.Ranged
                 window=math.min(maxSoloRangedWindow,math.max(soloProjectileWindow,duration+matchWindow))
             end
-            if H.usingNativeOutgoing then H.SetNativeOutgoing(false); fallbackDot=nil end
+            if H.usingNativeOutgoing and not recoverOutgoing() then return end
             recordAction(plate,'swing',window,window~=nil)
         end
         return
     end
-    if H.Plain(unitOrDuration)~='player' then return end
     if event=='UNIT_SPELLCAST_SENT' then
         local name,id,spell=H.Plain(a),H.Plain(b),H.Plain(c)
         if type(id)~='string' or type(spell)~='number' then return end
@@ -1092,27 +1219,46 @@ local function personalAction(event,unitOrDuration,a,b,c)
             recipient=plate
         end
         if #sentCasts>=8 then table.remove(sentCasts,1) end
-        sentCasts[#sentCasts+1]={id=id,spell=spell,at=GetTime(),plate=recipient,
+        local sent={id=id,spell=spell,at=GetTime(),plate=recipient,
             token=plateUnit(recipient),noRecipient=name==nil or name=='' or ambiguous or (not recipient and isAreaSpell(spell)~=nil)}
+        local rule=H.periodicSpells[spell]
+        -- On a solo opener there may be no threat yet. Treat a missing
+        -- recipient as a hypothesis only, never override a different name.
+        if (H.UsePartyMatching() or H.groupKey=='useSolo') and not recipient and plate
+            and (name==nil or name=='') and not isAreaSpell(spell)
+            and ((rule and not rule.auraOnly) or H.directSpellSchools[spell] or H.weaponSpellSchools[spell]
+                or rangedSpell(spell)) then
+            sent.observed,sent.observedToken=plate,plateUnit(plate)
+        end
+        sentCasts[#sentCasts+1]=sent
         return
     end
     local cast=findSentCast(H.Plain(a),H.Plain(b),true)
-    local bound=cast and cast.plate and (plate==cast.plate or (cast.token and getPlate(cast.token)==cast.plate))
-    if H.usingNativeOutgoing and bound and not isAreaSpell(cast.spell) then
-        H.SetNativeOutgoing(false)
-        fallbackDot=nil
+    if selectedCandidate(cast,plate) then
+        cast.plate,cast.token,cast.estimated=plate,cast.observedToken,true
     end
-    local ground=groundRule(H.Plain(b))
+    local bound=stillBound(cast,plate)
+    if H.usingNativeOutgoing and bound and not isAreaSpell(cast.spell) then
+        if not recoverOutgoing() then return end
+    end
     if not H.usingNativeOutgoing then beginAreaCast(H.Plain(b),H.Plain(a),cast and cast.plate) end
+    local ground=groundRule(H.Plain(b))
     if not H.usingNativeOutgoing and ground and not ground.channel then
         local now=GetTime()
         startGround(ground,H.Plain(a),H.Plain(b),now,now+ground.duration,ground.period)
     end
     if cast and ((cast.noRecipient and not cast.plate) or ground) and GrinHitsCharDB.nativeFallback and H.groupKey~='useSolo' then
+        if not H.usingNativeOutgoing and H.UsePartyMatching() and unknownSchools<2 and periodic:HasActive() then
+            return
+        end
         local alreadyNative=H.usingNativeOutgoing
         H.SetNativeOutgoing(true)
         if H.usingNativeOutgoing then
-            if not alreadyNative then clearMatches(); periodic:Clear() end
+            if not alreadyNative then
+                -- Queued SENT events can still identify subsequent successful casts.
+                clearMatches(false,true)
+                periodic:Pause()
+            end
             fallbackDot={spell=cast.spell,at=GetTime()}
             recoverPeriodicTarget()
             if alreadyNative or not H.usingNativeOutgoing then return end
@@ -1126,9 +1272,12 @@ local function personalAction(event,unitOrDuration,a,b,c)
     elseif bound and not H.usingNativeOutgoing then
         plate=cast.plate
         local spell,id=cast.spell,cast.id
-        if (ground or not periodic:Bind(plate,spell,id)) and (not ground or directAreaSchool(spell)) then
-            local rangedAuto=C_Spell.IsRangedAutoAttackSpell and H.Plain(C_Spell.IsRangedAutoAttackSpell(spell))
-            recordAction(plate,'cast',soloProjectileWindow,rangedAuto,id,not rangedAuto and H.directSpellSchools[spell])
+        if (ground or not periodic:Bind(plate,spell,id,cast.estimated,H.Plain(c))) and (not ground or directAreaSchool(spell)) then
+            local rangedAuto=rangedSpell(spell)
+            local rule=H.periodicSpells[spell]
+            local school=H.directSpellSchools[spell] or (rule and rule.school)
+                or ((cast.estimated or (H.UsePartyMatching() and H.projectileSpells[spell])) and H.weaponSpellSchools[spell])
+            recordAction(plate,'cast',soloProjectileWindow,rangedAuto,id,not rangedAuto and school,cast.estimated and not rangedAuto,spell)
         end
     end
 end
@@ -1137,9 +1286,11 @@ local recentEnemies={}
 local finalHitWindow=6
 local function updateContext()
     fallbackDot=nil
+    unknownSchools=0
     if H.usingNativeOutgoing then H.SetNativeOutgoing(false) end
     recentEnemies={}
     H.groupKey=H.GroupKey()
+    H.dungeonRaidID=H.groupKey=='useRaid' and H.DungeonID(H.groupKey) or nil
     periodic:Clear()
     clearMatches()
     H.SetTestMode(false)
@@ -1162,14 +1313,14 @@ function H.SetDisplayOption(key,value)
     else
         GrinHitsCharDB[key]=value
     end
-    if H.usingNativeOutgoing and (key=='personalOnly' or key=='damage' or key=='enemy' or key=='nativeFallback') then
+    if H.usingNativeOutgoing and (key=='personalOnly' or key=='damage' or key=='enemy' or key=='enemyDamage' or key=='nativeFallback') then
         H.SetNativeOutgoing(false)
     end
     if key=='enabled' or key==H.groupKey then
         updateContext()
     else
         recentEnemies={}
-        if key=='enemy' or key=='personalOnly' or key=='damage' then
+        if key=='enemy' or key=='enemyDamage' or key=='personalOnly' or key=='damage' then
             periodic:Clear()
         end
         clearMatches()
@@ -1206,8 +1357,19 @@ local function combatEvent(_,_,unit,action,flags,amount,schoolMask)
         selected=plate
     end
     local alias=unit~='target' and plate and plate==selected
+    -- An estimate needs a readable school. If the client consistently omits
+    -- it, defer subsequent unknown casts to the user's configured fallback.
+    -- Keep observing availability while Blizzard numbers are active.
+    if H.UsePartyMatching() and GrinHitsCharDB.personalOnly and unit=='target'
+        and category=='enemy' and H.Plain(action)=='WOUND' then
+        local mask=H.Plain(schoolMask)
+        if type(mask)=='number' and mask>=1 and mask<=127 and mask%1==0 then unknownSchools=0
+        else
+            unknownSchools=math.min(2,unknownSchools+1)
+        end
+    end
     if H.usingNativeOutgoing and category=='enemy' and H.Plain(action)~='HEAL' then return end
-    if GrinHitsCharDB.personalOnly and plate then
+    if GrinHitsCharDB.personalOnly and GrinHitsCharDB.enemyDamage and plate then
         if pending and plate==pending.plate then match=pending
         elseif departing and plate==departing.plate and GetTime()<=departing.departureDeadline then match=departing end
         -- A killing blow can be delivered on the original token after the target
@@ -1216,7 +1378,7 @@ local function combatEvent(_,_,unit,action,flags,amount,schoolMask)
             and (unit=='target' or alias or unit==match.token)
         if originalRecipient then category='enemy' end
     end
-    if plate and GrinHitsCharDB.personalOnly and not H.usingNativeOutgoing and H.IsActive()
+    if plate and GrinHitsCharDB.enemyDamage and GrinHitsCharDB.personalOnly and not H.usingNativeOutgoing and H.IsActive()
         and GrinHitsCharDB.target~='off' and (groundField or periodic:HasCandidates(plate)) then
         local kind,display,crit=H.Feedback(action,flags,amount,GrinHitsCharDB.healing)
         local school=H.Plain(schoolMask)
@@ -1247,11 +1409,13 @@ local function combatEvent(_,_,unit,action,flags,amount,schoolMask)
     if alias and not finalFight and not (category=='enemy' and GrinHitsCharDB.personalOnly) then return end
     local kind,display,crit=H.Feedback(action,flags,amount,GrinHitsCharDB.healing)
     if not kind then return end
+    if not visibleType(category,kind) then return end
     if category=='enemy' and kind~='heal' and GrinHitsCharDB.personalOnly then
         if plate and H.IsActive() and GrinHitsCharDB.target~='off' and not originalRecipient
             and areaImpact(areaCast,plate,unit,kind,display,crit,H.Plain(schoolMask)) then return end
         if unit=='target' or alias or originalRecipient then
-            recordImpact(unit,kind,display,crit,H.Plain(schoolMask),plate,match)
+            local mask=H.Plain(schoolMask)
+            recordImpact(unit,kind,display,crit,mask,plate,match)
         end
         return
     end
@@ -1357,6 +1521,7 @@ events:SetScript('OnEvent',function(self,event,...)
         if ...~='GrinHits' then H.HookPortraitText(); return end
         H.InitializeProfiles(initializeSettings)
         H.groupKey=H.GroupKey()
+        H.dungeonRaidID=H.groupKey=='useRaid' and H.DungeonID(H.groupKey) or nil
         createLane('player',-130,-90,'Preview · incoming')
         createLane('target',130,60,'Preview · target, all sources')
         self:RegisterUnitEvent('UNIT_COMBAT','player','target')
@@ -1383,13 +1548,24 @@ events:SetScript('OnEvent',function(self,event,...)
     elseif event=='PLAYER_SWING' or event=='UNIT_SPELLCAST_SENT' or event=='UNIT_SPELLCAST_SUCCEEDED' then
         personalAction(event,...)
     elseif event=='UNIT_SPELLCAST_CHANNEL_START' or event=='UNIT_SPELLCAST_CHANNEL_UPDATE' or event=='UNIT_SPELLCAST_CHANNEL_STOP' then
-        local unit,id,spell=...
+        local unit,id,spell,fourth,fifth=...
+        local barID
+        if event=='UNIT_SPELLCAST_CHANNEL_STOP' then barID=H.Plain(fifth) else barID=H.Plain(fourth) end
         id,spell=H.Plain(id),H.Plain(spell)
-        if H.Plain(unit)=='player' and GrinHitsCharDB.personalOnly and GrinHitsCharDB.damage and H.IsActive()
-            and GrinHitsCharDB.target~='off' and not H.usingNativeOutgoing then
+        if H.Plain(unit)=='player' and GrinHitsCharDB.personalOnly and visibleType('enemy','hit') and H.IsActive()
+            and GrinHitsCharDB.target~='off' then
             local sent=findSentCast(id,spell)
-            if groundRule(spell) then groundChannel(event,id,spell)
-            else periodic:Channel(event,id,spell,sent and sent.plate) end
+            local selected=getPlate('target')
+            local estimated=event=='UNIT_SPELLCAST_CHANNEL_START' and selectedCandidate(sent,selected)
+            local recipient=estimated and selected or (sent and sent.plate)
+            if H.usingNativeOutgoing then
+                if event=='UNIT_SPELLCAST_CHANNEL_STOP' then periodic:Channel(event,id,spell,nil,nil,barID)
+                elseif event=='UNIT_SPELLCAST_CHANNEL_START' and (estimated or stillBound(sent,selected))
+                    and not isAreaSpell(spell) and periodic:Channel(event,id,spell,recipient,estimated,barID) then
+                    recoverOutgoing()
+                end
+            elseif groundRule(spell) then groundChannel(event,id,spell)
+            else periodic:Channel(event,id,spell,recipient,estimated,barID) end
         end
     elseif event=='PLAYER_LOGOUT' then
         periodic:Clear()
@@ -1397,11 +1573,14 @@ events:SetScript('OnEvent',function(self,event,...)
     elseif event=='PLAYER_LEAVING_WORLD' then
         groundField=nil
     elseif event=='PLAYER_REGEN_ENABLED' then
+        unknownSchools=0
         if groundField and groundField.window then finishArea(groundField.window) end
         groundField=nil
         if H.usingNativeOutgoing then H.SetNativeOutgoing(false); clearMatches() end
     elseif event=='GROUP_ROSTER_UPDATE' then
-        if H.GroupKey()~=H.groupKey then
+        local group=H.GroupKey()
+        local dungeon=group=='useRaid' and H.DungeonID(group) or nil
+        if group~=H.groupKey or dungeon~=H.dungeonRaidID then
             updateContext()
             if H.RefreshGroupSettings then H.RefreshGroupSettings() end
         end
@@ -1453,7 +1632,8 @@ events:SetScript('OnEvent',function(self,event,...)
         if plate and ((pending and (pending.plate==plate or pending.token==unit))
             or (latestHit and (latestHit.plate==plate or latestHit.token==unit))) then clearMatches(true) end
     elseif event=='PLAYER_TARGET_CHANGED' then
-        if pending and ((pending.count>0 and pending.count<=(pending.limit or 1)) or (pending.count==0 and pending.token and not getPlate('target')
+        for _,cast in ipairs(sentCasts) do cast.observed,cast.observedToken=nil,nil end
+        if pending and ((pending.count>0 and pending.count<=(pending.limit or 1)) or (pending.count==0 and pending.token and (pending.estimated or not getPlate('target'))
             and GetTime()<=pending.expires)) then
             departing=pending
             departing.departureDeadline=GetTime()+positionLifetime
