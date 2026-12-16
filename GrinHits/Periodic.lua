@@ -133,7 +133,7 @@ end
 function Tracker:Pause()
     self.channelCast=nil
     for _,list in pairs(self.plates) do
-        for _,dot in pairs(list) do dot.hit=nil end
+        for _,dot in pairs(list) do dot.hit=nil; dot.pair=nil end
     end
 end
 function Tracker:HasActive()
@@ -252,25 +252,51 @@ local function playerBar(spell,barID)
         return
     end
     if current~=spell or (barID and observed and observed~=barID) then return end
-    return from/1000,to/1000,observed or barID
+    return from/1000,to/1000,observed
 end
 local function sameChannel(cast,id,spell,barID)
     if not cast or cast.spell~=spell then return false end
     if cast.barID and barID then return cast.barID==barID end
     return cast.id==id
 end
+-- Keep cadence anchored to the first public bar. An update can move the
+-- displayed start as well as the end. A moved start requires the very same
+-- public bar ID from UnitChannelInfo and cannot extend or restart a channel.
+local function reviseChannel(self,dot,start,expires,observed)
+    local now=GetTime()
+    if not dot.token or self.token(dot.plate)~=dot.token or now>(dot.stop or dot.expires)
+        or expires<=now or expires>(dot.stop or dot.expires) then return false end
+    if start~=dot.start and (not dot.barID or observed~=dot.barID or start>now+tolerance
+        or math.abs(start-dot.start)>dot.expires-expires+.04) then return false end
+    dot.barStart,dot.stop=start,expires
+    local remaining=(expires-dot.start)/dot.period-(dot.ticks-1)
+    dot.shortEnd=dot.ticks>=3 and remaining>=.2 and remaining<=.8 and expires or nil
+    return true
+end
 -- A channel may shorten or end early. Observe only this player's public casting
 -- bar, bind once to the validated cast recipient, and discard the interrupted tail.
 function Tracker:Channel(event,id,spell,plate,estimated,barID)
     id,spell,barID=H.Plain(id),H.Plain(spell),H.Plain(barID)
+    local active,binding=self.channel,self.channelCast
     if type(id)~='string' or type(spell)~='number' then
+        -- A player UPDATE can lack a cast GUID even though the public bar
+        -- is available. Only amend an existing cast, never create one here.
+        if active and event=='UNIT_SPELLCAST_CHANNEL_UPDATE'
+            and (not id or id==active.id) and (not spell or spell==active.spell)
+            and (not barID or not active.barID or barID==active.barID) then
+            local start,finish,observed=playerBar(active.spell,active.barID or barID)
+            local identified=(id and id==active.id) or (observed and observed==active.barID)
+            if start and identified then reviseChannel(self,active.dot,start,finish,observed) end
+        end
         return
     end
     local rule=timing(spell)
     if not rule or not rule.channel then return end
-    local active,binding=self.channel,self.channelCast
     local ongoing=sameChannel(active,id,spell,barID)
     local pending=sameChannel(binding,id,spell,barID)
+    if event=='UNIT_SPELLCAST_CHANNEL_UPDATE' and (not ongoing or active.id~=id) then
+        return
+    end
     if event=='UNIT_SPELLCAST_CHANNEL_STOP' then
         if pending then self.channelCast=nil end
         if ongoing then
@@ -291,26 +317,18 @@ function Tracker:Channel(event,id,spell,plate,estimated,barID)
         or (event=='observe' and math.abs(start-binding.at)>tolerance) then
         return
     end
-    local baseTicks=math.floor(rule.duration/rule.period+.5)
-    if baseTicks<1 then return end
     if ongoing then
-        -- Pushback can remove an end tick. Preserve the observed initial cadence.
-        if start~=active.dot.start then return end
-        active.dot.stop=expires
-        -- A shortened channel can end with a partial tick. Only consider
-        -- an explicitly updated endpoint well clear of both regular slots.
-        local dot=active.dot
-        local remaining=(expires-start)/dot.period-(baseTicks-1)
-        dot.shortEnd=event=='UNIT_SPELLCAST_CHANNEL_UPDATE' and baseTicks>=3
-            and remaining>=.2 and remaining<=.8 and expires or nil
+        if event=='UNIT_SPELLCAST_CHANNEL_UPDATE' then reviseChannel(self,active.dot,start,expires,observed) end
         return
     end
+    local baseTicks=math.floor(rule.duration/rule.period+.5)
+    if baseTicks<1 then return end
     if active then active.dot.stop=math.min(GetTime(),active.dot.stop or active.dot.expires) end
     local dot=self:Attach(plate,spell,rule,start,expires,(expires-start)/baseTicks,false)
     dot.estimated=estimated
     dot.observedOnly=event=='observe'
-    dot.barID,dot.ticks=observed,baseTicks
-    self.channel,self.channelCast={id=id,spell=spell,barID=observed,dot=dot},nil
+    dot.barID,dot.ticks=observed or barID,baseTicks
+    self.channel,self.channelCast={id=id,spell=spell,barID=dot.barID,dot=dot},nil
     return true
 end
 
@@ -319,8 +337,8 @@ function Tracker:Finish(dot,removed)
         local hit=dot.hit
         dot.hit=nil
         dot.previousMatched,dot.matched=dot.matched,dot.index
-        if dot.estimated then
-            if not removed and not hit.partial and not dot.observedOnly then learnTiming(self,dot,hit.at) end
+        if dot.estimated and not removed and not hit.partial and not hit.paired and not dot.observedOnly then
+            learnTiming(self,dot,hit.at)
         end
         self.render(hit,removed)
     end
@@ -384,11 +402,77 @@ local function stillChanneling(self,dot,now)
     local endpoint=dot.shortEnd or dot.expires
     if now>=endpoint-.04 and dot.matched and dot.matched>=dot.ticks-1 then return true end
     if not self.channel or self.channel.dot~=dot then return false end
-    local start,expires=playerBar(dot.spell,dot.barID)
-    if start==dot.start and expires>=now-.04 then return true end
+    local start,expires,observed=playerBar(dot.spell,dot.barID)
+    if start and start==(dot.barStart or dot.start) and expires>=now-.04
+        and (start==dot.start or observed==dot.barID) then return true end
     self.channel=nil
     dot.stop,dot.hit,dot.shortEnd=now,nil,nil
     return false
+end
+local function collectPair(self,dot,unit,now,amount,crit,school)
+    local pair=dot.pair
+    local previous=pair[#pair]
+    if school~=dot.rule.school or (unit~='target' and unit~=dot.token) then
+        pair.invalid=true
+    elseif previous and previous.at==now then
+        if previous[unit] then pair.invalid=true end
+        previous[unit]=true
+    elseif previous and (pair[2] or now-previous.at<.01) then
+        pair.invalid=true
+    else
+        pair[#pair+1]={at=now,kind='hit',amount=amount,crit=crit,school=school,plate=dot.plate,
+            token=dot.token,position=self.position(dot.plate),paired=true,[unit]=true}
+    end
+end
+-- Wait out both windows if a confirmed channel and debuff tick together.
+-- Require exactly two frames on the same unit stream. At least one must
+-- fit both schedules. Never learn timing from the pair.
+local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school)
+    if b.observedOnly then a,b,i,j=b,a,j,i end
+    if not a.observedOnly or b.rule.channel or not H.UsePartyMatching()
+        or i<2 or j<2 or a.matched~=i-1 or b.matched~=j-1
+        or a.rule.school~=school or b.rule.school~=school
+        or not a.token or a.token~=b.token or a.token~=self.token(a.plate)
+        or (unit~='target' and unit~=a.token) then return false end
+    local pair=a.pair
+    if not pair then
+        if b.pair or (a.index==i and b.index==j) then return false end
+        -- A report may already be waiting on just one timer before the
+        -- shared window opens. Move it into the pair, including its alias
+        -- flags. A consumed or contested slot must never be reopened.
+        local queued=(a.index==i and a) or (b.index==j and b)
+        local first
+        if queued then
+            first=queued.hit
+            if not first or first.kind~='hit' or first.partial or first.school~=school
+                or first.token~=a.token or now-first.at<.01 then return false end
+            first.target,first[a.token]=queued.targetReport,queued.plateReport
+            first.paired=true
+            queued.hit=nil
+        end
+        local slack,offset=tickWindow(self,b,now)
+        local deadline=math.max(a.start+i*a.period+.04,b.start+j*b.period+slack+offset)
+        pair={first}
+        a.pair,b.pair=pair,pair
+        a.index,b.index=i,j
+        C_Timer.After(math.max(0,deadline-now),function()
+            local valid=a.pair==pair and b.pair==pair and a.index==i and b.index==j
+            if a.pair==pair then a.pair=nil end
+            if b.pair==pair then b.pair=nil end
+            if not valid or self.plates[a.plate]~=list or list[family(a.spell,a.rule)]~=a
+                or list[family(b.spell,b.rule)]~=b or self.token(a.plate)~=a.token then return end
+            local one,two=pair[1],pair[2]
+            if pair.invalid or not two or b.unverified or
+                not ((one.target and two.target) or (one[a.token] and two[a.token])) then
+                return
+            end
+            a.hit,b.hit=pair[1],pair[2]
+            self:Finish(a,false)
+            self:Finish(b,false)
+        end)
+    elseif b.pair~=pair or a.index~=i or b.index~=j then return false end
+    collectPair(self,a,unit,now,amount,crit,school)
+    return true
 end
 function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     if not kind or kind=='heal' then return false end
@@ -396,7 +480,7 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     if enemy then self:CheckAuras(unit,plate,kind,school,now) end
     local list=self.plates[plate]
     if not list then return false end
-    local match,index,partial
+    local match,index,partial,other,second,contested
     for _,dot in pairs(list) do
         local elapsed=now-dot.start
         local i=math.floor(elapsed/dot.period+.5)
@@ -418,16 +502,29 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
         if not dot.inFlight and not dot.unverified and (inWindow or last)
             and (applicationAvoid or (i>0 and kind=='hit' and matchingSchool))
             and stillChanneling(self,dot,now) then
-            if match then
-                -- Multiple schedules can explain this same impact; never count it twice.
-                match.hit,dot.hit=nil,nil
-                return true
+            if not match then match,index,partial=dot,i,last
+            elseif not other then other,second,partial=dot,i,partial or last
+            else
+                contested=true
+                dot.hit,dot.pair=nil,nil
             end
-            match,index,partial=dot,i,last
         end
     end
     if not match then return false end
+    if other then
+        if not contested and not partial and kind=='hit'
+            and pairedImpact(self,list,match,index,other,second,unit,now,amount,crit,school) then return true end
+        match.hit,other.hit,match.pair,other.pair=nil,nil,nil,nil
+        return true
+    end
     local dot=match
+    if dot.pair then
+        if dot.index==index then
+            collectPair(self,dot,unit,now,amount,crit,school)
+            return true
+        end
+        dot.pair=nil
+    end
     local report=unit=='target' and 'targetReport' or 'plateReport'
     if dot.index==index then
         if dot.hit and (dot[report] or now~=dot.hit.at) then

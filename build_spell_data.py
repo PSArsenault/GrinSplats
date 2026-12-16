@@ -41,15 +41,19 @@ UTILITY_FAMILIES = {
     "druid": {"Soothe Animal", "Hibernate"},
     "hunter": {"Hunter's Mark", "Concussive Shot"},
     "mage": {"Polymorph"},
-    "paladin": {"Hammer of Justice"},
-    "priest": {"Silence", "Mind Soothe"},
-    "rogue": {"Sap"},
+    "paladin": {"Hammer of Justice", "Turn Undead", "Repentance"},
+    "priest": {"Silence", "Mind Soothe", "Shackle Undead"},
+    "rogue": {"Sap", "Blind"},
     "shaman": {"Purge"},
-    "warlock": {"Curse of Weakness"},
+    "warlock": {"Curse of Weakness", "Fear", "Banish"},
     "warrior": {"Disarm"},
 }
 # Other cards of the same name include triggers or proc effects.
-UTILITY_IDS = {2096, 10909, 15286}  # Mind Vision, Vampiric Embrace
+UTILITY_IDS = {
+    2096, 10909, 15286,  # Mind Vision, Vampiric Embrace
+    8122, 8124, 10888, 10890, 27610,  # Psychic Scream (area fear)
+    5484, 17928,  # Howl of Terror (area fear)
+}
 
 
 def weapon_action(card, name, rows):

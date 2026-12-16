@@ -1861,8 +1861,13 @@ do
  H.SetDisplayOption('nativeFallback',true)
  advance(3)
  local before=#fontCalls
- for _,spell in ipairs({10953,453,15286,8955,14323,2637,5116,118,853,15487,2070,370,702,676}) do
+ for _,spell in ipairs({10953,453,15286,8955,14323,2637,5116,118,853,15487,2070,370,702,676,
+     9484,9485,10955,8122,8124,10888,10890,5484,17928,5782,710,2878,20066,2094}) do
+  assert(H.utilitySpells[spell],'control spell missing from generated data '..spell)
   cast(secret,spell); assert(not H.usingNativeOutgoing,'utility spell switched on native damage')
+ end
+ for _,spell in ipairs({122,339,1776,1715,5246}) do
+  assert(not H.utilitySpells[spell],'damage or triggered spell classified as pure control '..spell)
  end
  -- Stratholme: SENT and SUCCEEDED with no usable CHANNEL_START. The public
  -- bar becomes available next frame. Exercise all targeted channel ranks.
@@ -1894,6 +1899,99 @@ do
   end
   assert(checked[18807] and checked[15407] and checked[5144] and checked[689] and checked[1120])
   print('PASS: '..n..' generated targeted channel entries with missing START')
+  -- Scholomance: successful targeted cast, opaque START and UPDATE, incoming
+  -- damage during the channel. Shifted bar fields are a simulated condition.
+  for _,spell in ipairs({18807,5144,689,1120}) do
+   local rule=H.periodicSpells[spell]
+   advance(25)
+   local t,prior,id=now,#fontCalls,'pushback-'..spell
+   local ticks=math.floor(rule.duration/rule.period+.5)
+   local begin,finish=t,t+rule.duration
+   UnitChannelInfo=function(unit)
+    assert(unit=='player')
+    return nil,nil,nil,begin*1000,finish*1000,nil,nil,spell,nil,nil,814
+   end
+   event('UNIT_SPELLCAST_SENT','player',secret,id,spell)
+   event('UNIT_SPELLCAST_CHANNEL_START','player',opaque,opaque,814)
+   event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell,814)
+   advance(.812*rule.period)
+   begin,finish=t+.75*rule.period,t+rule.duration-.75*rule.period
+   event('UNIT_SPELLCAST_CHANNEL_UPDATE','player',opaque,opaque,814)
+   for j=1,ticks do
+    local due=j==ticks and finish or t+j*rule.period
+    advance(due-now-.008)
+    tickHit('nameplate8',rule.school); tickHit('target',rule.school)
+    advance(.075)
+    assert(renderedHits(prior)==j,'shifted bar '..spell..' tick '..j)
+   end
+   event('UNIT_SPELLCAST_CHANNEL_STOP','player',opaque,opaque,nil,814)
+   advance(t+rule.duration-now); tickHit('target',rule.school); advance(.28)
+   assert(renderedHits(prior)==ticks,'revived shortened tail '..spell)
+  end
+  print('PASS: hidden channel events, same public bar and shortened ticks for priest, mage and warlock')
+  -- Overlapping ticks. A prior confirmed Plague and an observed channel each
+  -- have one tick, then two same-school reports ~33 ms apart and a final
+  -- Mind Flay report after the bar vanishes. Dispatch through OnEvent.
+  advance(25)
+  local prior=#fontCalls
+  cast(secret,19280)
+  advance(3); tickHit('nameplate8',32); tickHit('target',32)
+  advance(.986)
+  local opening=now
+  UnitChannelInfo=function()
+   return nil,nil,nil,opening*1000,(opening+3)*1000,nil,nil,18807,nil,nil,815
+  end
+  cast(secret,18807)
+  advance(1); tickHit('nameplate8',32); tickHit('target',32)
+  advance(1.002); tickHit('nameplate8',32); tickHit('target',32)
+  advance(.033); tickHit('nameplate8',32); tickHit('target',32)
+  assert(renderedHits(prior)==2,'pair rendered before arbitration')
+  advance(.969)
+  UnitChannelInfo=function() end
+  tickHit('nameplate8',32); tickHit('target',32)
+  advance(.26)
+  assert(renderedHits(prior)==5,'Scholomance pair or final tick was lost or duplicated')
+  event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  -- UBRS. Pain is already queued when the terminal channel tick
+  -- arrives 78 ms later, still inside both schedules. Use the recorded
+  -- combat log deltas with simulated target/nameplate alias delivery.
+  advance(25)
+  local stamp,prior=now,#fontCalls
+  local function reportAt(offset)
+   advance(stamp+offset-now)
+   tickHit('nameplate8',32); tickHit('target',32)
+  end
+  cast(secret,10894)
+  reportAt(2.996); reportAt(6); reportAt(8.998)
+  advance(stamp+9.063-now)
+  UnitChannelInfo=function()
+   return nil,nil,nil,(stamp+9.063)*1000,(stamp+12.063)*1000,nil,nil,18807,nil,nil,816
+  end
+  cast(secret,18807)
+  reportAt(10.071); reportAt(11.065)
+  reportAt(11.999)
+  UnitChannelInfo=function() end
+  reportAt(12.077)
+  assert(renderedHits(prior)==5,'UBRS pair finalized too soon')
+  advance(.18)
+  assert(renderedHits(prior)==7,'UBRS debuff-first pair lost or duplicated: '..renderedHits(prior))
+  event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  -- Same ordering on a warlock's Corruption and Drain Life. The next
+  -- ordinary tick must still count once after both timers have fired.
+  advance(25)
+  stamp,prior=now,#fontCalls
+  cast(secret,11672)
+  reportAt(3)
+  advance(stamp+4.063-now)
+  UnitChannelInfo=function()
+   return nil,nil,nil,(stamp+4.063)*1000,(stamp+9.063)*1000,nil,nil,689,nil,nil,817
+  end
+  cast(secret,689)
+  reportAt(5.063); reportAt(6); reportAt(6.074); reportAt(7.064)
+  advance(.25)
+  assert(renderedHits(prior)==5,'Corruption and Drain Life ordering or duplicate regression')
+  event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  print('PASS: debuff-first pairs for Priest and Warlock through the combat event handler')
   UnitChannelInfo=saved
  end
  -- The same party matcher is exercised through real spell IDs for all nine

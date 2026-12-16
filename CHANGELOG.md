@@ -1,5 +1,15 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.9
+
+### Fewer missing hits when spells overlap
+
+- **Only my outgoing damage** can now show both hits when a channel and a damage-over-time spell tick close together on the same enemy. This includes Shadow Word: Pain with Mind Flay and Corruption with Drain Life. The order of the two reports can vary.
+- When incoming damage shortens a channel, GrinSplats can keep tracking its ticks if the game confirms the same cast bar. This also applies to channels such as Arcane Missiles.
+- Non-damaging control spells such as Psychic Scream, Shackle Undead and Howl of Terror no longer trigger a switch to Blizzard damage numbers.
+
+The personal filter remains experimental and off by default. It can still miss hits, especially the first tick of a channel, or show another player's damage on a shared target.
+
 ## 0.6.19-beta.8
 
 ### Choose damage and healing for each unit

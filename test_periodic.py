@@ -251,6 +251,72 @@ do
   assert(not hit(enemy1,'target',32),'late stop extended shortened channel')
  end
  shortened(true,false); shortened(true,true); shortened(false,false)
+ -- A later UPDATE may only adjust a known cast, with a public identity.
+ for _,test in ipairs({
+   {'wrong',18807,12,12}, {'tracked',18807,13,13}, {hidden,1111,12,12},
+   {hidden,hidden,12,13}, {hidden,hidden,12,nil}, {hidden,hidden,13,12}
+ }) do
+  bind(); advance(start+.01); advance(start+.8)
+  local active=h.channel
+  UnitChannelInfo=function() return nil,nil,nil,(start+.75)*1000,(start+2.25)*1000,nil,nil,18807,nil,nil,test[4] end
+  h:Channel('UNIT_SPELLCAST_CHANNEL_UPDATE',test[1],test[2],enemy1,true,test[3])
+  assert(active==h.channel and not active.dot.stop,'conflicting update created or changed a channel')
+ end
+ bind(); advance(start+.01); advance(start+.8)
+ UnitChannelInfo=function() return nil,nil,nil,start*1000,(start+2.25)*1000,nil,nil,18807 end
+ h:Channel('UNIT_SPELLCAST_CHANNEL_UPDATE',hidden,hidden,nil,nil,hidden)
+ assert(not h.channel.dot.stop,'update with no readable identity')
+ C_Secrets.ShouldUnitSpellCastBeSecret=function() return true end
+ UnitChannelInfo=function() error('restricted player bar read') end
+ h:Channel('UNIT_SPELLCAST_CHANNEL_UPDATE',hidden,hidden,nil,nil,12)
+ C_Secrets.ShouldUnitSpellCastBeSecret=nil
+ assert(not h.channel.dot.stop)
+ h:Clear(); h:Channel('UNIT_SPELLCAST_CHANNEL_UPDATE','tracked',18807,enemy1,true,12)
+ assert(not h.channel,'update attached a fresh recipient')
+ -- Reproduce the two impact frames in a channel and debuff overlap. Alias order can change,
+ -- and the second report may fall only in the debuff's wider window.
+ local function overlap(mode,early)
+  h:Clear(); start=now; local prior=#damage
+  h:Bind(enemy1,19280,'debuff',true)
+  advance(start+3); assert(hit(enemy1,'target',32)); advance(start+3.2)
+  advance(start+4)
+  UnitChannelInfo=function() return nil,nil,nil,(start+4)*1000,(start+7)*1000,nil,nil,18807,nil,nil,12 end
+  h:Bind(enemy1,18807,'tracked',true,12); advance(start+4.01)
+  advance(start+5); assert(hit(enemy1,'target',32)); advance(start+5.15)
+  assert(#damage==prior+2)
+  advance(start+(early and 5.935 or 6.002))
+  assert(hit(enemy1,'target',32,91))
+  if mode~='aliases' and mode~='reversed' then assert(hit(enemy1,'nameplate1',32,91)) end
+  if mode=='already-contested' then
+   advance(start+5.942); assert(hit(enemy1,'target',32,12))
+  end
+  if mode=='already-paused' then h:Pause() end
+  if mode~='single' then
+   advance(start+(mode=='same' and 6.002 or mode=='later' and 6.075 or 6.035))
+   assert(hit(enemy1,'nameplate1',32,73))
+   if mode~='aliases' then assert(hit(enemy1,'target',32,73)) end
+  end
+  if mode=='third' then advance(start+6.06); assert(hit(enemy1,'target',32,11)) end
+  if mode=='paused' then h:Pause() end
+  if mode=='removed' then h:Remove('nameplate1',nil,true) end
+  if mode=='reused' then enemy1.unit='nameplate9' end
+  advance(start+6.25)
+  enemy1.unit='nameplate1'
+  if mode=='both' or mode=='later' or mode=='reversed' then
+   assert(#damage==prior+4 and damage[prior+3].amount==91 and damage[prior+4].amount==73,mode)
+   UnitChannelInfo=function() end
+   advance(start+7.004); assert(hit(enemy1,'target',32)); advance(start+7.2)
+   assert(#damage==prior+5,'lost terminal tick after resolving overlap')
+  else assert(#damage==prior+2,'pair must stay ambiguous '..mode) end
+ end
+ for _,mode in ipairs({'both','later','reversed','single','same','aliases','third','paused','removed','reused'}) do
+  overlap(mode)
+ end
+ -- Pending debuff before the first shared frame. Never promote a slot
+ -- whose hit was already cancelled, or treat a delayed alias as two hits.
+ for _,mode in ipairs({'both','reversed','aliases','third','paused','removed','reused','already-paused','already-contested'}) do
+  overlap(mode,true)
+ end
 end
 """)
 print("PASS: periodic binding, Plague, hybrids, aliases, shared auras, restrictions, fallback, channels and spell metadata")
