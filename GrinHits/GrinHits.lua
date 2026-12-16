@@ -135,11 +135,43 @@ end
 -- Tight diamond: silhouettes overlap while the number centres stay distinct.
 local offsets={{0,16},{-21,0},{0,-16},{21,0}}
 local clusterDrop=20
-local numberFont='Interface\\AddOns\\GrinHits\\GrinPixelNumbersFine.ttf'
+local numberFont=artPath..'GrinPixelNumbersFine.ttf'
+-- Adding letters to the numeric font changes how its small digits rasterize.
+local pixelTextPath=artPath..'GrinPixelText.ttf'
+local fontProbe
+local function checkPixelText()
+    -- A hidden zero-size region can report unusable measurements during load.
+    -- Measure only our own fixed lettering on a laid-out, transparent region.
+    if not fontProbe then
+        fontProbe=UIParent:CreateFontString(nil,'ARTWORK')
+        fontProbe:SetPoint('CENTER',UIParent,'CENTER')
+        fontProbe:SetSize(160,24)
+        fontProbe:SetAlpha(0)
+    end
+    fontProbe:Show()
+    if fontProbe:SetFont(pixelTextPath,14,'OUTLINE')==false then return end
+    local path=fontProbe:GetFont()
+    if not path or not path:lower():find('grinpixeltext.ttf',1,true) then return end
+    fontProbe:SetText('iiii')
+    local narrow=fontProbe:GetUnboundedStringWidth()
+    fontProbe:SetText('mmmm')
+    local wide=fontProbe:GetUnboundedStringWidth()
+    if narrow>0 and wide>narrow*1.5 then return pixelTextPath end
+end
+function H.LoadPixelText()
+    if H.pixelTextFont then return H.pixelTextFont end
+    local ok,path=pcall(checkPixelText)
+    if fontProbe then fontProbe:Hide() end
+    if ok then H.pixelTextFont=path end
+    return H.pixelTextFont
+end
 H.styles={{'Splat','Shaded'},{'Classic','Stepped'},{'Star','Starburst'},{'Round','Round'}}
 H.healStyles={{'Heal','Plus'},{'Spark','Spark'},{'Heart','Heart'}}
 H.fonts={{'pixel','Grin Pixel (Default)'}}
 local fontFiles={pixel=numberFont}
+function H.NumberFontSpec(id)
+    return fontFiles[id],14,id=='pixel' and 'MONOCHROME' or 'OUTLINE'
+end
 local function loadFonts()
     if fontFiles.wow then return end
     local labels={['arialn.ttf']='Arial Narrow',['frizqt__.ttf']='Friz Quadrata',
@@ -403,7 +435,7 @@ local function show(unit,kind,amount,crit,preview,schoolMask,personalHit,already
     if not index then return 'four larger hits visible' end
     local s=lane.slots[index]; lane.next=index%4+1
     local readable=H.Plain(amount)
-    local numericAvoid=kind=='avoid' and GrinHitsCharDB.zeroAvoids
+    local numericAvoid=kind=='avoid' and (GrinHitsCharDB.zeroAvoids or readable=='0')
     s.rank=type(readable)=='number' and readable or nil
     -- Restricted amounts get enough space for four digits without inspecting them.
     local diameter=numericAvoid and 26 or 42
@@ -419,9 +451,14 @@ local function show(unit,kind,amount,crit,preview,schoolMask,personalHit,already
     local font=GrinHitsCharDB.damageFont
     if kind=='heal' and GrinHitsCharDB.healFont~='damage' then font=GrinHitsCharDB.healFont end
     if kind=='avoid' and not numericAvoid then
-        s.number:SetFont(font=='pixel' and fontFiles.wow or fontFiles[font],11,'OUTLINE, MONOCHROME')
+        if font=='pixel' and H.pixelTextFont and type(readable)=='string' then
+            -- Longer labels such as Reflect need the narrower 10-unit grid.
+            s.number:SetFont(H.pixelTextFont,#readable>=6 and 10 or 11,'OUTLINE')
+        else
+            s.number:SetFont(font=='pixel' and fontFiles.wow or fontFiles[font],11,'OUTLINE, MONOCHROME')
+        end
     else
-        s.number:SetFont(fontFiles[font],14,font=='pixel' and 'MONOCHROME' or 'OUTLINE')
+        s.number:SetFont(H.NumberFontSpec(font))
     end
     -- SetText is the sole sink for potentially secret combat amounts.
     s.number:SetText(numericAvoid and '0' or amount)
@@ -464,7 +501,7 @@ local function sampleDeck(mode,loop)
     end
     return cards
 end
-local outcomes={'Miss','Dodge','Resist'}
+local outcomes=H.avoidLabels
 local function drawSample(key,card,crit,group,burstHit)
     if card=='avoid' and not burstHit then
         show(key,'avoid',outcomes[math.random(#outcomes)],false,true,nil,nil,nil,group)
@@ -1585,6 +1622,7 @@ events:SetScript('OnEvent',function(self,event,...)
             if H.RefreshGroupSettings then H.RefreshGroupSettings() end
         end
     elseif event=='PLAYER_ENTERING_WORLD' then
+        H.LoadPixelText()
         updateContext(); H.HookPortraitText()
         if H.RefreshGroupSettings then H.RefreshGroupSettings() end
         if C_NamePlate and C_NamePlate.GetNamePlates then

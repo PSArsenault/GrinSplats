@@ -43,7 +43,11 @@ function M:SetupMenu(generator) self.menuGenerator=generator; self:GenerateMenu(
 function M:GenerateMenu()
  self.radio={}
  self.menuGenerator(self,{CreateRadio=function(_,title,selected,choose,id)
-  self.radio[title]={selected=selected,choose=choose,id=id}
+  local entry={selected=selected,choose=choose,id=id}
+  function entry:GetData() return self.id end
+  function entry:AddInitializer(init) self.init=init end
+  self.radio[title]=entry
+  return entry
  end})
 end
 function M:SetScrollChild(child) self.scrollChild=child end
@@ -91,6 +95,22 @@ function CreateFrame(kind,name,parent,template)
  local f=setmetatable({scripts={},Low=false,High=false,parent=parent}, {__index=M})
  if name then _G[name]=f end
  if template=='UICheckButtonTemplate' then f.Text=f:CreateFontString() end
+ if template=='WowStyle1DropdownTemplate' then
+  f.Text=f:CreateFontString()
+  f.Arrow=f:CreateTexture()
+  function f.Text:SetAlpha(a) self.alpha=a end
+  function f.Text:SetFontObject(face) self.face=face end
+  function f.Text:GetFont() return self.face.path end
+  function f.Text:GetUnboundedStringWidth() return 130 end
+  f.strokes={}
+  function f:CreateTexture()
+   local t=M.CreateTexture(self)
+   function t:Hide() self.visible=false end
+   function t:Show() self.visible=true end
+   self.strokes[#self.strokes+1]=t
+   return t
+  end
+ end
  if template=='InputScrollFrameTemplate' then
   f.CharCount=f:CreateFontString()
   f.EditBox=CreateFrame('EditBox',nil,f)
@@ -120,6 +140,29 @@ GrinTestDuplicate=fakeFont('FONTS/CLIENTFACE.TTF')
 GrinTestAddonFont=fakeFont('Interface/AddOns/Other/Other.ttf')
 function GetFonts() return {'GrinTestNativeFont','GrinTestDuplicate','GrinTestAddonFont'} end
 UIParent={GetEffectiveScale=function() return .8 end}
+function UIParent:CreateFontString()
+ assert(not testProbe)
+ local probe={}
+ testProbe=probe
+ function probe:SetSize(w,h) self.sized=w>0 and h>0 end
+ function probe:SetPoint() self.anchored=true end
+ function probe:SetAlpha(a) self.alpha=a end
+ function probe:Hide() self.hidden=true end
+ function probe:Show() self.hidden=false end
+ function probe:SetFont(path,size,flags)
+  assert(path:find('GrinPixelText.ttf',1,true) and size==14)
+  if probeFault=='error' then error('font not ready') end
+  if probeFault=='missing' then return false end
+  self.path=path
+ end
+ function probe:GetFont() return probeFault=='wrong' and 'Fonts/ARIALN.TTF' or self.path end
+ function probe:SetText(text) self.text=text end
+ function probe:GetUnboundedStringWidth()
+  if self.hidden or not self.sized or not self.anchored or self.alpha~=0 then return 0 end
+  return probeFault=='boxes' and 32 or ({iiii=12,mmmm=36})[self.text]
+ end
+ return probe
+end
 local function plate(token)
  return {namePlateUnitToken=token,IsForbidden=function() return false end,IsShown=function() return true end}
 end
@@ -145,13 +188,22 @@ lua.execute((root/'GrinHits/GrinHits.lua').read_text(),'GrinHits',ns)
 lua.execute('''
 local dispatch=frames[1].scripts.OnEvent
 dispatch(frames[1],'ADDON_LOADED','GrinHits')
+assert(not H.pixelTextFont and not testProbe)
 assert(GrinHitsCharDB.style=='Splat')
 assert(GrinHitsCharDB.otherFights==false)
+probeFault='missing'
 dispatch(frames[1],'PLAYER_ENTERING_WORLD')
+assert(not H.pixelTextFont and testProbe.hidden)
+for _,fault in ipairs({'wrong','error','boxes'}) do
+ probeFault=fault
+ assert(not H.LoadPixelText() and testProbe.hidden)
+end
+probeFault=nil
 assert(values.floatingCombatTextCombatDamage_v2=='0')
 dispatch(frames[1],'PLAYER_LOGOUT')
 assert(values.floatingCombatTextCombatDamage_v2=='1')
 dispatch(frames[1],'PLAYER_ENTERING_WORLD')
+assert(H.pixelTextFont and H.pixelTextFont:find('GrinPixelText.ttf',1,true) and testProbe.hidden)
 assert(values.floatingCombatTextCombatDamage_v2=='0')
 local count=#frames
 assert(count==11) -- event frame, two lanes, eight reusable splats
@@ -235,6 +287,49 @@ assert(#frames==count) -- reuse the nearby preview pool
 H.SetTestMode(false); assert(ticker.cancelled and not H.testMode)
 for _,f in ipairs(frames) do assert(not f.scripts.OnUpdate) end
 ''')
+lua.execute('''
+local dispatch=frames[1].scripts.OnEvent
+local function send(action,flag)
+ now=now+2
+ local count=#fontCalls
+ dispatch(frames[1],'UNIT_COMBAT','player',action,flag,0,1)
+ assert(#fontCalls==count+1)
+ return frames[2].lastSlot.number
+end
+local words={'Miss','Dodge','Parry','Immune','Evade','Resist','Absorb','Block','Deflect','Reflect'}
+table.sort(words)
+assert(table.concat(words,',')==table.concat(H.avoidLabels,','))
+for _,id in ipairs({'pixel','morpheus.ttf'}) do
+ H.SetNumberFont('damageFont',id)
+ local digits=H.NumberFontSpec(id)
+ for _,zeros in ipairs({false,true}) do
+  H.SetDisplayOption('zeroAvoids',zeros)
+  for _,word in ipairs(words) do
+   for _,action in ipairs({word:upper(),'WOUND','HEAL'}) do
+    local text=send(action,action==word:upper() and '' or word:upper())
+    assert(text.value==(zeros and '0' or word))
+    if zeros then
+     assert(text.font[1]==digits and text.font[2]==14)
+    elseif id=='pixel' then
+     assert(text.font[1]==H.pixelTextFont and text.font[2]==(#word>=6 and 10 or 11))
+    else
+     assert(text.font[1]==digits and text.font[2]==11)
+    end
+   end
+  end
+  local text=send('WOUND','UNKNOWN')
+  assert(text.value=='0' and text.font[1]==digits and text.font[2]==14)
+ end
+end
+H.SetDisplayOption('zeroAvoids',false)
+H.SetNumberFont('damageFont','pixel')
+local path=H.pixelTextFont
+H.pixelTextFont=nil
+assert(send('RESIST','').font[1]==H.NumberFontSpec('wow'))
+H.pixelTextFont=path
+assert(send('RESIST','').font[1]==path)
+''')
+print('PASS: all 10 outcomes through direct, WOUND and HEAL events with Grin Pixel, native, zero and fallback text')
 lua.execute((root/'GrinHits/Settings.lua').read_text(),'GrinHits',ns)
 lua.execute('''
 Settings={RegisterCanvasLayoutCategory=function(panel) settingsPanel=panel; return {GetID=function() return 42 end} end,
@@ -252,7 +347,25 @@ ColorPickerFrame={
  GetExtraInfo=function(self) return self.info.extraInfo end,
  GetColorRGB=function(self) return self.r,self.g,self.b end,
 }
-H.CreateSettings(); H.OpenSettings()
+assert(SLASH_GRINHITS3=='/grinsplats')
+local faces={}
+function CreateFont(name)
+ assert(not faces[name])
+ local face={}
+ function face:SetFont(path,size,flags)
+  if path=='missing' then error('Unavailable font') end
+  if path=='bad' then return false end
+  if path=='empty' then return end
+  if failTextFace and path:find('GrinPixelText.ttf',1,true) then return false end
+  self.path,self.size,self.flags=path,size,flags
+ end
+ function face:GetFont() return self.path,self.size,self.flags end
+ faces[name]=face
+ return face
+end
+H.pixelTextFont=nil
+probeFault='boxes'
+SlashCmdList.GRINHITS('')
 local controls,sliders,offsetSliders,menus={},{},{},{}
 for _,frame in ipairs(frames) do
  local title=rawget(frame,'title') or (rawget(frame,'Text') and frame.Text.value)
@@ -268,6 +381,8 @@ local function click(title)
  control.scripts.OnClick(control)
 end
 settingsPanel.scripts.OnShow()
+assert(menus[1].Text.alpha==0 and #menus[1].strokes>60 and menus[1].strokes[1].visible)
+assert(menus[2].Text.alpha==0 and #menus[2].strokes>80 and menus[2].strokes[1].visible)
 assert(not controls.General.enabled and controls.General.anchor[2]==0)
 local function panelSample()
  for _,frame in ipairs(frames) do
@@ -354,6 +469,106 @@ for _,entry in ipairs(H.healStyles) do
 end
 assert(GrinHitsCharDB.healFont=='damage' and menus[2].radio['Same as Damage hitsplats']
  and not menus[1].radio['Same as Damage hitsplats'])
+do
+ -- Menu regions are pooled and cannot use SetFont. Only independent Font objects can.
+ local function region(title)
+  local text={value=title}
+  function text:SetAlpha(value) self.alpha=value end
+  function text:GetFont() return wrongMenuFace and 'Fonts/ARIALN.TTF' or self.face.path end
+  function text:SetFont() error('Menu compositor disallows SetFont') end
+  function text:SetFontObject(face) self.face=face end
+  function text:GetText() return self.value end
+  function text:SetTextToFit(value) assert(self.face); self.value=value; self.refit=true end
+  function text:GetUnboundedStringWidth() return #self.value*8 end
+  function text:SetPoint(point) self.point=point end
+  function text:SetJustifyH() end
+  function text:SetHeight() end
+  function text:SetTextColor() end
+  return text
+ end
+ local function openRow(index,title,fail)
+  local entry=assert(menus[index].radio[title])
+  local row={fontString=region(title),runs={}}
+  function row:AttachTexture()
+   local t={}
+   function t:SetSize(w,h) self.w,self.h=w,h end
+   function t:SetPoint(_,ref,_,x,y) assert(ref==row.fontString); self.x,self.y=x,y end
+   function t:ClearAllPoints() end
+   function t:SetColorTexture(r,g,b,a) assert(r==1 and g==1 and b==1 and a==1) end
+   function t:Show() self.visible=true end
+   self.runs[#self.runs+1]=t
+   return t
+  end
+  function row:AttachFontString() assert(not self.sample); self.sample=region(); return self.sample end
+  local width,height=entry.init(row,entry)
+  assert(row.fontString.value==title)
+  if fail then assert(not row.sample and not row.fontString.face); return end
+  if entry.id=='pixel' or (entry.id=='damage' and GrinHitsCharDB.damageFont=='pixel') then
+   if H.pixelTextFont and not failTextFace and not wrongMenuFace then
+    assert(row.fontString.refit and row.fontString.face.path==H.pixelTextFont)
+    assert(row.fontString.alpha==1 and #row.runs==0)
+   else
+    assert(row.fontString.alpha==0 and #row.runs>=60)
+    for _,t in ipairs(row.runs) do
+     assert(t.visible and t.x>=0 and t.x+t.w<=width-44-row.sample:GetUnboundedStringWidth())
+     assert(t.y<height/2 and t.y-t.h>=-height/2)
+    end
+   end
+   assert(row.sample.face.path==H.NumberFontSpec('pixel'))
+  else
+   assert(row.fontString.refit and row.fontString.face==row.sample.face)
+  end
+  assert(row.sample.value=='1234' and row.sample.point=='RIGHT')
+  if #row.runs==0 then assert(width>=row.fontString:GetUnboundedStringWidth()+row.sample:GetUnboundedStringWidth()+32) end
+  assert(height>=20)
+  return row.sample.face
+ end
+ openRow(1,'Grin Pixel (Default)')
+ openRow(2,'Same as Damage hitsplats')
+ local countRuns=#menus[1].strokes
+ choose('Grin Pixel (Default)',1)
+ assert(#menus[1].strokes==countRuns and menus[1].strokes[1].visible)
+ probeFault=nil
+ failTextFace=true
+ openRow(1,'Grin Pixel (Default)')
+ failTextFace=false
+ wrongMenuFace=true
+ openRow(1,'Grin Pixel (Default)')
+ openRow(2,'Same as Damage hitsplats')
+ wrongMenuFace=false
+ local pixel=openRow(1,'Grin Pixel (Default)')
+ choose('Grin Pixel (Default)',1)
+ assert(menus[1].Text.face.path==H.pixelTextFont and menus[2].Text.face.path==H.pixelTextFont)
+ assert(menus[1].Text.alpha==1 and not menus[1].strokes[1].visible and not menus[2].strokes[1].visible)
+ assert(pixel.path:find('GrinPixelNumbersFine.ttf',1,true) and pixel.flags=='MONOCHROME')
+ assert(openRow(2,'Same as Damage hitsplats')==pixel)
+ for _,font in ipairs(H.fonts) do
+  local face=openRow(1,font[2])
+  local path,_,flags=H.NumberFontSpec(font[1])
+  assert(face.path==path and face.flags==flags and openRow(2,font[2])==face)
+ end
+ choose('Morpheus',1)
+ assert(menus[1].Text.face==menus[2].Text.face and menus[1].Text.face.path:lower():find('morpheus.ttf',1,true))
+ assert(openRow(2,'Same as Damage hitsplats')==openRow(1,'Morpheus'))
+ menus[1]:GenerateMenu(); menus[2]:GenerateMenu()
+ assert(openRow(1,'Grin Pixel (Default)')==pixel)
+ assert(openRow(2,'Same as Damage hitsplats').path:lower():find('morpheus.ttf',1,true))
+ local count=0
+ for _ in pairs(faces) do count=count+1 end
+ assert(count==#H.fonts+1 and GrinHitsCharDB.healFont=='damage')
+ local spec=H.NumberFontSpec
+ H.NumberFontSpec=function(id) return id,14,'OUTLINE' end
+ for _,bad in ipairs({'missing','bad','empty'}) do
+  local entry=menus[1].radio['ClientFace']
+  entry.id=bad
+  openRow(1,'ClientFace',true)
+  entry.id='clientface.ttf'
+ end
+ H.NumberFontSpec=spec
+ assert(openRow(1,'ClientFace').path=='Fonts/ClientFace.ttf')
+ choose('Grin Pixel (Default)',1)
+ assert(openRow(2,'Same as Damage hitsplats')==pixel)
+end
 choose('Morpheus',1); choose('Same as Damage hitsplats',2)
 assert(sample.lastSlot.kind=='heal' and sample.lastSlot.number.font[1]:lower():find('morpheus.ttf',1,true))
 choose('Grin Pixel (Default)',1)
@@ -394,8 +609,10 @@ local zeros=controls['Show 0 for misses and avoids']
 assert(not zeros.checked)
 zeros:SetChecked(true); click('Show 0 for misses and avoids')
 assert(GrinHitsCharDB.zeroAvoids and sample.slots[1].number.value=='0')
+assert(sample.slots[1].number.font[1]:find('GrinPixelNumbersFine.ttf',1,true))
 zeros:SetChecked(false); click('Show 0 for misses and avoids')
-assert(({Miss=true,Dodge=true,Resist=true})[sample.slots[1].number.value])
+assert(H.Feedback(sample.slots[1].number.value:upper(),'',0,false)=='avoid')
+assert(sample.slots[1].number.font[1]==H.pixelTextFont)
 local static=controls['Static test']
 static:SetChecked(false); click('Static test'); assert(not sample.scripts.OnUpdate)
 sliders[1].scripts.OnMouseUp(sliders[1]); assert(not sample.scripts.OnUpdate)

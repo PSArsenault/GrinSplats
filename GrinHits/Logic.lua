@@ -62,6 +62,9 @@ function H.IsActive()
 end
 local avoids={MISS='Miss',DODGE='Dodge',PARRY='Parry',IMMUNE='Immune',EVADE='Evade',
     RESIST='Resist',ABSORB='Absorb',BLOCK='Block',DEFLECT='Deflect',REFLECT='Reflect'}
+H.avoidLabels={}
+for _,label in pairs(avoids) do H.avoidLabels[#H.avoidLabels+1]=label end
+table.sort(H.avoidLabels)
 function H.Feedback(event,flags,amount,healing)
     event,flags=H.Plain(event),H.Plain(flags)
     if event=='WOUND' or (event=='HEAL' and healing) then

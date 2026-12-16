@@ -1,5 +1,16 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.10
+
+### Preview fonts before choosing one
+
+- Open **/grinsplats** and select **Damage** or **Healing**. The **Number font** menu shows each name and a **1234** sample in that font. The selected font also appears when the menu is closed.
+- **Same as Damage hitsplats** follows your damage font in the healing menu and in combat.
+- Grin Pixel now has matching letters for **Miss**, **Resist**, **Dodge** and seven other combat outcomes. The original number shapes are unchanged. The preview can show all ten outcomes. **Show 0 for misses and avoids** still displays a zero.
+- If the game cannot load the new lettering immediately, GrinSplats retries and uses the same pixel shapes for the menu labels. Combat words fall back to Arial Narrow while the font is unavailable.
+
+Existing profiles and settings carry over. **Only my outgoing damage** remains experimental. It can still miss hits or include another player's damage on shared targets.
+
 ## 0.6.19-beta.9
 
 ### Fewer missing hits when spells overlap

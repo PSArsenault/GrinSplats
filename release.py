@@ -37,7 +37,7 @@ def build(ref):
         raise ValueError("Use main, alpha, beta, or the vX.Y.Z tag matching the TOC")
 
     scripts = [line for line in toc.splitlines() if line and not line.startswith("#")]
-    files = [TOC, *scripts, "GrinPixelNumbersFine.ttf"]
+    files = [TOC, *scripts, "GrinPixelNumbersFine.ttf", "GrinPixelText.ttf"]
     files.extend(style + layer + ".tga" for style in ("Splat", "Classic", "Round", "Star", "Heal", "Spark", "Heart")
                  for layer in ("Fill", "MediumFill", "CritFill", "Border"))
     if any(name != Path(name).name for name in files) or set(files) != {p.name for p in ADDON.iterdir()}:

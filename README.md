@@ -1,12 +1,12 @@
 # GrinSplats
 
-GrinSplats displays damage, healing, and avoided attacks as pixel-art hitsplats in World of Warcraft: Forever. Open **Settings → AddOns → GrinSplats** or type **/grinhits**.
+GrinSplats displays damage, healing, and avoided attacks as pixel-art hitsplats in World of Warcraft: Forever. Open **Settings → AddOns → GrinSplats** or type **/grinsplats**. **/grinhits** and **/grinhitsplats** also work.
 
 | Your character | Friendly unit | Enemy |
 | --- | --- | --- |
 | ![Incoming hits on the player portrait](media/player-portrait.png) | ![A critical hit on a friendly unit](media/critical-hit.png) | ![Damage and an avoided attack on an enemy](media/enemy-hits.png) |
 
-Choose a number font in **Damage**. Healing defaults to **Same as Damage hitsplats** and follows later font changes. To give heals their own font, choose one in **Healing**. Both menus offer Grin Pixel and Blizzard fonts from your client. Enable spell-school colors in **Damage** to edit each school's swatch. Avoided hits can display the outcome or a blue zero.
+Choose **Number font** in **Damage** to compare Grin Pixel and the fonts available in your WoW client. Each row shows a **1234** sample. Healing defaults to **Same as Damage hitsplats** and follows later font changes. To give heals their own font, choose one in **Healing**. Enable spell-school colors in **Damage** to edit each school's swatch. Avoided hits can display a word such as **Resist** in the selected font or a blue zero.
 
 In **Healing hitsplats**, choose **Plus** (default), **Spark**, or **Heart**. Healing defaults to purple. Turn off **Use healing color** for a neutral gray fill. The healing swatch stays editable either way.
 

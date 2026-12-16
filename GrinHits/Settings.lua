@@ -108,25 +108,167 @@ local function choiceRow(page, key, choices, x, y, width, icons, choose)
     return refresh
 end
 
+-- Blizzard pools menu regions and allows SetFontObject, but not SetFont on them.
+-- Share one font object per face between the menu and its collapsed caption.
+local menuFonts, menuFontCount, pendingFonts = {}, 0, {}
+local function menuFont(id)
+    if menuFonts[id] then return menuFonts[id] end
+    local path, size, flags
+    if id == 'pixelText' then
+        path, size, flags = H.LoadPixelText(), 14, 'OUTLINE'
+    else
+        path, size, flags = H.NumberFontSpec(id)
+    end
+    if not path then return end
+    local face = pendingFonts[id]
+    if not face then
+        menuFontCount = menuFontCount + 1
+        face = CreateFont('GrinSplatsMenuFont' .. menuFontCount)
+        pendingFonts[id] = face
+    end
+    local ok, result = pcall(face.SetFont, face, path, size, flags)
+    if ok and result ~= false and face:GetFont() then
+        menuFonts[id], pendingFonts[id] = face, nil
+        return face
+    end
+end
+
+-- If a reload cannot see the new TTF, draw the two fixed names from the same
+-- Grin Pixel glyphs. Each entry is advance followed by x,y,width,height runs.
+-- These are only used in settings, never in the combat rendering loop.
+local pixelGlyphs = {
+    [' ']={3},
+    ['(']={4,0,2,1,3,1,1,1,1,1,5,1,1,2,0,1,1,2,6,1,1},
+    [')']={4,0,0,1,1,0,6,1,1,1,1,1,1,1,5,1,1,2,2,1,3},
+    ['D']={6,0,0,1,7,1,0,3,1,1,6,3,1,4,1,1,5},
+    ['G']={6,0,1,1,5,1,0,4,1,1,6,3,1,2,3,3,1,4,4,1,2},
+    ['P']={6,0,0,1,7,1,0,3,1,1,3,3,1,4,1,1,2},
+    ['S']={6,0,1,1,2,0,6,4,1,1,0,4,1,1,3,3,1,4,4,1,2},
+    ['a']={5,0,5,1,1,1,2,2,1,1,4,3,1,1,6,3,1,3,3,1,1,3,5,1,1},
+    ['e']={5,0,3,1,3,1,2,2,1,1,4,3,1,1,6,3,1,3,3,1,1},
+    ['f']={5,0,2,3,1,1,1,1,1,1,3,1,4,2,0,2,1},
+    ['g']={5,0,3,1,3,0,8,3,1,1,2,3,1,1,6,3,1,3,3,1,3,3,7,1,1},
+    ['h']={5,0,0,1,7,1,2,2,1,3,3,1,4},
+    ['i']={2,0,0,1,1,0,2,1,5},
+    ['l']={3,0,0,1,6,1,6,1,1},
+    ['m']={6,0,2,1,5,1,2,1,1,2,3,1,4,3,2,1,1,4,3,1,4},
+    ['n']={5,0,2,1,5,1,2,2,1,3,3,1,4},
+    ['p']={5,0,2,1,7,1,2,2,1,1,6,2,1,3,3,1,3},
+    ['r']={5,0,2,1,5,1,3,1,1,2,2,2,1},
+    ['s']={5,0,3,1,1,0,6,3,1,1,2,3,1,1,4,2,1,3,5,1,1},
+    ['t']={4,0,2,3,1,1,1,1,1,1,3,1,3,2,6,1,1},
+    ['u']={5,0,2,1,4,1,6,3,1,3,2,1,4},
+    ['x']={6,0,2,1,1,0,6,1,1,1,3,1,1,1,5,1,1,2,4,1,1,3,3,1,1,3,5,1,1,4,2,1,1,4,6,1,1},
+}
+local function drawPixelLabel(owner, label, title, pool)
+    local cell, x, used = 1.5, 0, 0
+    if PixelUtil and PixelUtil.GetNearestPixelSize then
+        local snapped = PixelUtil.GetNearestPixelSize(cell, owner:GetEffectiveScale(), 1)
+        if snapped >= 1.25 and snapped <= 1.66 then cell = snapped end
+    end
+    local top = title == 'Grin Pixel (Default)' and 3.5 or 4.5
+    for char in title:gmatch('.') do
+        local glyph = pixelGlyphs[char]
+        for i = 2, #glyph, 4 do
+            used = used + 1
+            local stroke
+            if pool then
+                stroke = pool[used] or owner:CreateTexture(nil, 'OVERLAY')
+                pool[used] = stroke
+            else
+                stroke = owner:AttachTexture()
+            end
+            stroke:ClearAllPoints()
+            stroke:SetPoint('TOPLEFT', label, 'LEFT', (x + glyph[i]) * cell, (top - glyph[i+1]) * cell)
+            stroke:SetSize(glyph[i+2] * cell, glyph[i+3] * cell)
+            stroke:SetColorTexture(1, 1, 1, 1)
+            stroke:Show()
+        end
+        x = x + glyph[1]
+    end
+    label:SetAlpha(0)
+    return (x - 1) * cell
+end
+
+local function selectedFont(id)
+    return id == 'damage' and GrinHitsCharDB.damageFont or id
+end
+
+local function styleFontName(owner, label, id, title, pool)
+    if pool then
+        for _, stroke in ipairs(pool) do stroke:Hide() end
+    end
+    label:SetAlpha(1)
+    if id == 'pixel' and (title == 'Grin Pixel (Default)' or title == 'Same as Damage hitsplats') then
+        local face = menuFont('pixelText')
+        if face then label:SetFontObject(face) end
+        local applied = face and label:GetFont()
+        if not applied or not applied:lower():find('grinpixeltext.ttf', 1, true) then
+            return drawPixelLabel(owner, label, title, pool)
+        end
+    else
+        label:SetFontObject(menuFont(id) or 'GameFontHighlightSmall')
+    end
+    if not pool then label:SetTextToFit(title) end
+    return label:GetUnboundedStringWidth()
+end
+
+local function previewFontRow(row, description)
+    local label = row.fontString
+    if not label then return end
+    local id = selectedFont(description:GetData())
+    local face = menuFont(id)
+    if not face then return end
+    local width = styleFontName(row, label, id, label:GetText())
+    local digits = row:AttachFontString()
+    digits:SetFontObject(face)
+    digits:SetPoint('RIGHT', row, 'RIGHT', -6, 0)
+    digits:SetJustifyH('RIGHT')
+    digits:SetHeight(20)
+    digits:SetTextColor(1, .82, 0)
+    digits:SetTextToFit('1234')
+    -- Leave space for the radio, a gap and the right inset, even on long font names.
+    return math.max(200, 44 + width + digits:GetUnboundedStringWidth()), 22
+end
+
 local function appearanceControls(damage, heals, general, preview)
     label(damage, 'Hitsplat style', 0, -40, 'GameFontNormal')
     local damageStyle = choiceRow(damage, 'style', H.styles, 0, -61, 80, 'damage', function(id)
         H.SetStyle(id)
         preview(nil, 'damage')
     end)
+    local captions = {}
+    local function refreshCaptions()
+        for _, refresh in ipairs(captions) do refresh() end
+    end
     local function fontRow(page, key, y, mode)
         label(page, 'Number font', 4, y - 6)
         local dropdown = CreateFrame('DropdownButton', nil, page, 'WowStyle1DropdownTemplate')
         dropdown:SetPoint('TOPLEFT', 95, y)
-        dropdown:SetSize(204, 26)
+        dropdown:SetSize(224, 26)
+        local caption, strokes = dropdown.Text, {}
+        caption:ClearAllPoints()
+        caption:SetPoint('LEFT', dropdown, 'LEFT', 9, 0)
+        caption:SetPoint('RIGHT', dropdown.Arrow, 'LEFT', -2, 0)
+        caption:SetHeight(20)
+        caption:SetJustifyH('LEFT')
+        captions[#captions+1] = function()
+            local choice = GrinHitsCharDB[key]
+            local title = choice == 'damage' and 'Same as Damage hitsplats' or H.fonts[1][2]
+            styleFontName(dropdown, caption, selectedFont(choice), title, strokes)
+        end
         dropdown:SetupMenu(function(_, menu)
             local function selected(id) return GrinHitsCharDB[key] == id end
             local function choose(id)
                 H.SetNumberFont(key, id)
+                refreshCaptions()
                 preview(nil, mode)
             end
-            if key == 'healFont' then menu:CreateRadio('Same as Damage hitsplats', selected, choose, 'damage') end
-            for _, entry in ipairs(H.fonts) do menu:CreateRadio(entry[2], selected, choose, entry[1]) end
+            local function addFont(id, name)
+                menu:CreateRadio(name, selected, choose, id):AddInitializer(previewFontRow)
+            end
+            if key == 'healFont' then addFont('damage', 'Same as Damage hitsplats') end
+            for _, entry in ipairs(H.fonts) do addFont(entry[1], entry[2]) end
         end)
         return function() dropdown:GenerateMenu() end
     end
@@ -254,6 +396,7 @@ local function appearanceControls(damage, heals, general, preview)
         healStyle()
         damageFont()
         healFont()
+        refreshCaptions()
         zeroAvoids:SetChecked(GrinHitsCharDB.zeroAvoids)
         schoolCheck:SetChecked(GrinHitsCharDB.schoolColors)
         showDamage:SetChecked(GrinHitsCharDB.damage)
