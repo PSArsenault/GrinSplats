@@ -23,6 +23,8 @@
 - Recording starts only on request. It stops after three minutes or 600 events. Use **/grinsplats debug off** to stop early, **status** to check progress or **clear** to discard the report.
 - The report omits character names, GUIDs, chat, damage amounts and profile contents. GrinSplats leaves WoW combat logging and its advanced setting untouched on the beta.
 
+[Pre-upload checks](https://github.com/PSArsenault/GrinSplats/blob/beta/RELEASING.md) passed for beta.11 runtime `9ca52c1` under the October 22, 2026 CurseForge moderation policy.
+
 ## 0.6.19-beta.10
 
 ### Preview fonts before choosing one
