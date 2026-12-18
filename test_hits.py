@@ -185,9 +185,35 @@ GrinHitsCharDB=nil
 ''')
 lua.execute((root/'GrinHits/Profiles.lua').read_text(),'GrinHits',ns)
 lua.execute((root/'GrinHits/GrinHits.lua').read_text(),'GrinHits',ns)
+lua.execute((root/'GrinHits/Settings.lua').read_text(),'GrinHits',ns)
 lua.execute('''
+Settings={RegisterCanvasLayoutCategory=function(panel,name)
+ assert(not settingsPanel and name=='GrinSplats' and panel.hidden)
+ settingsPanel=panel
+ function panel:IsVisible() return not self.hidden end
+ function panel:Show()
+  if not self.hidden then return end
+  self.hidden=false
+  self.scripts.OnShow(self)
+ end
+ function panel:Hide()
+  if self.hidden then return end
+  self.hidden=true
+  if self.scripts.OnHide then self.scripts.OnHide(self) end
+ end
+ return {GetID=function() return 42 end}
+end,
+ RegisterAddOnCategory=function(category) assert(not settingsCategory); settingsCategory=category end,
+ OpenToCategory=function(id) assert(id==settingsCategory:GetID()); settingsPanel:Show() end}
+StaticPopupDialogs={}
+-- Offline replays load only the mock above, up to assert(SLASH_GRINHITS3
+''')
+lua.execute('''
+assert(SLASH_GRINHITS3=='/grinsplats')
 local dispatch=frames[1].scripts.OnEvent
 dispatch(frames[1],'ADDON_LOADED','GrinHits')
+assert(settingsCategory and settingsPanel.hidden and settingsPanel.scripts.OnShow)
+assert(not H.RefreshGroupSettings and not StaticPopupDialogs.GRINHITS_RESET_SETTINGS)
 assert(not H.pixelTextFont and not testProbe)
 assert(GrinHitsCharDB.style=='Splat')
 assert(GrinHitsCharDB.otherFights==false)
@@ -206,7 +232,7 @@ dispatch(frames[1],'PLAYER_ENTERING_WORLD')
 assert(H.pixelTextFont and H.pixelTextFont:find('GrinPixelText.ttf',1,true) and testProbe.hidden)
 assert(values.floatingCombatTextCombatDamage_v2=='0')
 local count=#frames
-assert(count==11) -- event frame, two lanes, eight reusable splats
+assert(count==12 and frames[count]==settingsPanel) -- event frame, two lanes, eight splats, one empty settings panel
 for i=1,100 do dispatch(frames[1],'UNIT_COMBAT','target','WOUND','',i,1) end
 assert(#frames==count and fontCalls[#fontCalls]==100)
 dispatch(frames[1],'UNIT_COMBAT','target','WOUND','CRITICAL',200,1)
@@ -330,11 +356,7 @@ H.pixelTextFont=path
 assert(send('RESIST','').font[1]==path)
 ''')
 print('PASS: all 10 outcomes through direct, WOUND and HEAL events with Grin Pixel, native, zero and fallback text')
-lua.execute((root/'GrinHits/Settings.lua').read_text(),'GrinHits',ns)
 lua.execute('''
-Settings={RegisterCanvasLayoutCategory=function(panel) settingsPanel=panel; return {GetID=function() return 42 end} end,
- RegisterAddOnCategory=function() end,OpenToCategory=function(id) assert(id==42) end}
-StaticPopupDialogs={}
 function StaticPopup_Show(id) shownDialog=id end
 function StaticPopup_Hide(id) if shownDialog==id then shownDialog=nil end end
 ColorPickerFrame={
@@ -347,7 +369,6 @@ ColorPickerFrame={
  GetExtraInfo=function(self) return self.info.extraInfo end,
  GetColorRGB=function(self) return self.r,self.g,self.b end,
 }
-assert(SLASH_GRINHITS3=='/grinsplats')
 local faces={}
 function CreateFont(name)
  assert(not faces[name])
@@ -365,7 +386,10 @@ function CreateFont(name)
 end
 H.pixelTextFont=nil
 probeFault='boxes'
-SlashCmdList.GRINHITS('')
+-- Opening through Blizzard's category list never calls the addon's slash handler.
+assert(settingsPanel.hidden and not H.RefreshGroupSettings and not GrinSplatsTransferDialog)
+settingsPanel:Show()
+assert(H.RefreshGroupSettings and StaticPopupDialogs.GRINHITS_RESET_SETTINGS and not GrinSplatsTransferDialog)
 local controls,sliders,offsetSliders,menus={},{},{},{}
 for _,frame in ipairs(frames) do
  local title=rawget(frame,'title') or (rawget(frame,'Text') and frame.Text.value)
@@ -380,7 +404,6 @@ local function click(title)
  local control=assert(controls[title],title)
  control.scripts.OnClick(control)
 end
-settingsPanel.scripts.OnShow()
 assert(menus[1].Text.alpha==0 and #menus[1].strokes>60 and menus[1].strokes[1].visible)
 assert(menus[2].Text.alpha==0 and #menus[2].strokes>80 and menus[2].strokes[1].visible)
 assert(not controls.General.enabled and controls.General.anchor[2]==0)
@@ -740,9 +763,12 @@ panelTimer=ticker
 repeatPreview:SetChecked(false); click('Nameplates and portrait')
 assert(not H.testMode and not panelTimer.cancelled and sample.scripts.OnUpdate)
 click('Both')
-settingsPanel.scripts.OnHide()
-assert(not H.testMode and ticker.cancelled)
-settingsPanel.scripts.OnShow(); assert(not repeatPreview.checked)
+local builtCount=#frames
+settingsPanel:Hide()
+H.RefreshGroupSettings()
+assert(not H.testMode and ticker.cancelled and not sample.scripts.OnUpdate)
+SlashCmdList.GRINHITS('')
+assert(settingsPanel:IsVisible() and #frames==builtCount and not repeatPreview.checked)
 assert(colorCheck.checked and sample.scripts.OnUpdate)
 colorCheck:SetChecked(false); click('Color all damage by spell school')
 for _,entry in ipairs(H.styles) do
@@ -785,7 +811,7 @@ assert(controls['Damage crit color'].rgb[2]==.78 and controls['Healing crit colo
 assert(not colorCheck.checked and sliders[1].value==1 and not sliders[2].enabled)
 assert(GrinHitsCharDB.healStyle=='Heal' and GrinHitsCharDB.useHealColor and GrinHitsCharDB.useCritBorder)
 assert(GrinHitsCharDB.healFont=='damage' and GrinHitsCharDB.damageFont=='pixel')
-settingsPanel.scripts.OnHide()
+settingsPanel:Hide()
 local before=#fontCalls
 while #timerQueue>0 do table.remove(timerQueue,1)() end
 assert(#fontCalls==before and not sample.scripts.OnUpdate)
@@ -1043,6 +1069,22 @@ assert(#fontCalls==beforeFinal+1 and fontCalls[#fontCalls]==82,'final aliases sh
 assert(displayed(events,'target'),'normal mode lost a final hit after threat cleared')
 plates.target=nil
 assert(displayed(strangerMob,'nameplate8'),'target loss discarded the original enemy plate')
+-- Same frame, separate damage schools. A mirrored physical hit should
+-- never swallow a plate-only Fire proc, even when the unit has died.
+do
+ now=now+1
+ plates.target=plates.nameplate8
+ local before=#fontCalls
+ local function shot(unit,school)
+  events.scripts.OnEvent(events,'UNIT_COMBAT',unit,'WOUND','',school==4 and 40 or 3,school)
+ end
+ shot('target',1); shot('nameplate8',4); shot('nameplate8',1)
+ assert(#fontCalls==before+2 and fontCalls[before+1]==3 and fontCalls[before+2]==40)
+ now=now+.2
+ shot('nameplate8',1); shot('nameplate8',1); shot('target',1); shot('target',1)
+ assert(#fontCalls==before+4,'same-school hits should pair by occurrence')
+ plates.target=nil
+end
 -- A recycled token and frame must never turn a bystander's kill into ours.
 events.scripts.OnEvent(events,'NAME_PLATE_UNIT_REMOVED','nameplate8')
 events.scripts.OnEvent(events,'NAME_PLATE_UNIT_ADDED','nameplate8')
@@ -1264,6 +1306,59 @@ do
    advance(.05); wound(token,2); wound('target',2); wound(second,2)
   end,1); clean(); plates.target=nil; event('PLAYER_TARGET_CHANGED')
   local oldChannel=UnitChannelInfo
+  -- Channel START and STOP can lack both cast GUID and spell ID. Exercise
+  -- all ground channel ranks with a late bar, then reject stale pulses.
+  local tested=0
+  for spell,rule in pairs(H.groundDamageSpells) do
+   if rule.channel then
+    tested=tested+1
+    local function exercise(mode,expected)
+     check(function()
+      local start=now
+      UnitChannelInfo=function()
+       if mode=='missing' or now<start+.02 then return end
+       local bar=mode=='replaced' and now>start+.3 and 71 or 70
+       return nil,nil,nil,start*1000,(start+rule.duration)*1000,nil,nil,spell,nil,nil,bar
+      end
+      field(spell)
+      advance(rule.period-.03)
+      wound(token,rule.school); wound(second,rule.school)
+      advance(.23)
+      event('UNIT_SPELLCAST_CHANNEL_STOP','player',nil,nil,nil,70)
+      advance(rule.period-.20); wound(token,rule.school)
+     end,expected)
+     clean()
+    end
+    exercise('late',2); exercise('missing',0); exercise('replaced',0)
+   end
+  end
+  assert(tested>=17)
+  print('PASS: '..tested..' ground channels with late, missing, and replaced bars')
+  -- A missing bar is shared only by recipients in the same frame. A new
+  -- frame or a channel event must retry, even if the cast ID is unreadable.
+  for _,mode in ipairs({'next frame','update','unreadable start','stopped'}) do
+   check(function()
+    local start,reads,missing=now,0,false
+    UnitChannelInfo=function()
+     reads=reads+1
+     if not missing then return nil,nil,nil,start*1000,(start+8)*1000,nil,nil,10,nil,nil,70 end
+    end
+    local id=field(10); advance(.98)
+    missing=true; reads=0
+    wound(token,16); wound(second,16)
+    assert(reads==1,'duplicate AoE bar read on '..mode)
+    missing=false
+    if mode=='next frame' then advance(.016)
+    elseif mode=='update' then event('UNIT_SPELLCAST_CHANNEL_UPDATE','player',id,10,70)
+    elseif mode=='unreadable start' then event('UNIT_SPELLCAST_CHANNEL_START','player',nil,nil,nil)
+    else event('UNIT_SPELLCAST_CHANNEL_STOP','player',id,10,nil,70) end
+    local before=reads
+    wound(token,16); wound(second,16)
+    assert(reads==before+(mode=='stopped' and 0 or 1),'bar retry on '..mode)
+   end,mode=='stopped' and 0 or 2)
+   clean()
+  end
+  print('PASS: one failed bar read per frame, same-frame event recovery and stop')
   check(function()
    local start=now; local ends=start+8
    UnitChannelInfo=function() return nil,nil,nil,start*1000,ends*1000,nil,nil,10 end
@@ -1346,7 +1441,8 @@ local function replaySoloFight(castTime,firstFlight,nextSwing,secondFlight,secon
   assert(anchor[5]==200*.6/(.8*GrinHitsCharDB.scale)+GrinHitsCharDB.plateOffset-18)
   advance(.1); lane.scripts.OnUpdate(lane)
  else
-  assert(renderedHits(start)==1 and not lane.scripts.OnUpdate)
+  assert(renderedHits(start)==2 and lane.scripts.OnUpdate and lane.anchor[2]==oldPlate,
+   'restricted final shot must keep its live attachment without reading coordinates')
  end
  plates.target=oldPlate; plates.nameplate8=oldPlate
  event('NAME_PLATE_UNIT_ADDED','nameplate8'); advance(1.5)
@@ -1411,6 +1507,72 @@ local function latePlateHit(inGroup)
 end
 latePlateHit(false); latePlateHit(true)
 grouped=false; event('GROUP_ROSTER_UPDATE')
+-- Physical auto-attacks use the same evidence for every class. Exercise both
+-- hands through the event dispatcher, including mirrored nameplate reports.
+do
+ local function check(label,expected,report)
+  advance(2)
+  local before=#fontCalls
+  report()
+  advance(1)
+  local n=renderedHits(before)
+  assert(n==expected,label..' expected '..expected..' got '..n)
+ end
+ local function strike(hand) event('PLAYER_SWING',2.8,hand) end
+ for _,party in ipairs({false,true}) do
+  grouped=party; event('GROUP_ROSTER_UPDATE')
+  for first=0,1 do
+   local function both() strike(first); advance(.02); strike(1-first); advance(.41) end
+   check('staggered hands',2,function() both(); impactPair(); advance(.08); impactPair() end)
+   check('same frame hands',2,function() both(); impactPair(); impactPair() end)
+   check('one pair for two hands',0,function() both(); impactPair() end)
+   check('surplus physical',0,function() both(); impactPair(); impactPair(); impactPair() end)
+   check('repeated same hand',0,function()
+    strike(first); advance(.02); strike(first); advance(.41); impactPair()
+   end)
+   check('fast then delayed hand',2,function()
+    strike(first); advance(.02); impactPair(); advance(.02); strike(1-first); advance(.42); impactPair()
+   end)
+   check('early spell proc',1,function()
+    strike(first); event('UNIT_COMBAT','target','WOUND','',opaque,32); advance(.52); impactPair()
+   end)
+   check('unreadable school',0,function()
+    strike(first); advance(.42); event('UNIT_COMBAT','target','WOUND','',opaque,opaque)
+   end)
+   check('expired swing',0,function() strike(first); advance(.66); impactPair() end)
+   check('competing physical',0,function() strike(first); advance(.05); impactPair(); advance(.4); impactPair() end)
+   -- Simulate a callback firing 1 ms early. The 950 ms cleanup used
+   -- to lose the hit if selection changed after the 650 ms deadline.
+   check('early melee callback',1,function()
+    strike(first); advance(.516)
+    C_Timer.After=function(delay,callback) queueTimer(delay-.001,callback) end
+    impactPair()
+    C_Timer.After=queueTimer
+    advance(.335); plates.target=nil; event('PLAYER_TARGET_CHANGED')
+   end)
+   plates.target=oldPlate; event('PLAYER_TARGET_CHANGED')
+   check('new action before cleanup',1,function()
+    strike(first); advance(.55)
+    C_Timer.After=function(delay,callback) queueTimer(delay+.3,callback) end
+    impactPair()
+    C_Timer.After=queueTimer
+    advance(.284); cast('Wolf',123)
+   end)
+   check('original plate after target loss',1,function()
+    strike(first); advance(.04); plates.target=nil; event('PLAYER_TARGET_CHANGED')
+    advance(.38); event('UNIT_COMBAT','nameplate8','WOUND','',opaque,1)
+   end)
+   plates.target=oldPlate; event('PLAYER_TARGET_CHANGED')
+   check('replacement plate',0,function()
+    strike(first); advance(.04); plates.target=nil; event('PLAYER_TARGET_CHANGED')
+    plates.nameplate8=plates.nameplate9; event('NAME_PLATE_UNIT_ADDED','nameplate8')
+    advance(.38); event('UNIT_COMBAT','nameplate8','WOUND','',opaque,1)
+   end)
+   plates.target=oldPlate; plates.nameplate8=oldPlate; event('NAME_PLATE_UNIT_ADDED','nameplate8')
+  end
+ end
+ grouped=false; event('GROUP_ROSTER_UPDATE')
+end
 -- The next-frame timer may run after losing both aliases, before either event.
 advance(2); local start=#fontCalls
 swing(); impactPair(); plates.target=nil; plates.nameplate8=nil; advance(.016)
@@ -1474,6 +1636,89 @@ plates.target=oldPlate; plates.nameplate8=oldPlate; event('NAME_PLATE_UNIT_ADDED
 local other={namePlateUnitToken='nameplate7',IsShown=function() return true end,IsForbidden=function() return false end}
 plates.nameplate7=other; event('NAME_PLATE_UNIT_ADDED','nameplate7')
 local originalHarmful=C_Spell.IsSpellHarmful
+-- Delayed child launches and paired self heals. Test the actual event
+-- handler with opaque damage markers. The scorer sees only SetText calls.
+do
+ local tap,controlled,all=UnitIsTapDenied,UnitPlayerControlled,C_NamePlate.GetNamePlates
+ local channel,priorThreat=UnitChannelInfo,threat.player.nameplate8
+ local playerHeals=GrinHitsCharDB.selfHealing
+ H.SetDisplayOption('selfHealing',false)
+ UnitIsTapDenied=function() return false end
+ UnitPlayerControlled=function() return false end
+ C_NamePlate.GetNamePlates=function() return {} end
+ C_Spell.IsSpellHarmful=function() return true end
+ threat.player.nameplate8=3
+ local function pair(school,one)
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,school)
+  if not one then event('UNIT_COMBAT','target','WOUND','',opaque,school) end
+ end
+ local function channelCase(parent,mode,expected)
+  advance(15)
+  local t,before=now,#fontCalls
+  local rule,child=H.periodicSpells[parent],H.channelChildren[parent]
+  local ticks=math.floor(rule.duration/rule.period+.5)
+  UnitChannelInfo=function()
+   if mode~='missing' and now<t+rule.duration then
+    return nil,nil,nil,t*1000,(t+rule.duration)*1000,nil,nil,parent,nil,nil,501
+   end
+  end
+  event('UNIT_SPELLCAST_SENT','player','Wolf','parent',parent)
+  if mode=='readable' or mode=='wrong' then event('UNIT_SPELLCAST_CHANNEL_START','player','parent',parent,501) end
+  event('UNIT_SPELLCAST_SUCCEEDED','player','parent',parent,501)
+  for i=1,ticks do
+   advance(t+i*rule.period-now)
+   event('UNIT_SPELLCAST_SUCCEEDED','player','child'..i,mode=='wrong' and 123 or child)
+   if i==ticks or mode=='interrupt' and i==2 then event('UNIT_SPELLCAST_CHANNEL_STOP','player','parent',parent,nil,501) end
+   advance((i%2==1 and .775 or .790)*rule.period)
+   pair(rule.school,mode=='one')
+   if mode=='extra' then pair(rule.school) end
+  end
+  advance(.4)
+  assert(renderedHits(before)==(expected or ticks),'missiles '..parent..' '..mode..' saw '..renderedHits(before))
+ end
+ local tested=0
+ for parent,child in pairs(H.channelChildren) do
+  tested=tested+1
+  assert(H.directSpellSchools[child]==H.periodicSpells[parent].school)
+  channelCase(parent,'normal'); channelCase(parent,'readable')
+  for _,mode in ipairs({'one','missing','extra','wrong'}) do channelCase(parent,mode,0) end
+ end
+ assert(tested>=11 and H.channelChildren[5145]==7270)
+ channelCase(5145,'interrupt',2)
+ threat.player.nameplate8=2; channelCase(5145,'contested',0); threat.player.nameplate8=3
+ print('PASS: '..tested..' projectile channels, interruption, wrong child, contested and incomplete reports')
+ UnitChannelInfo=channel
+ local function leech(id,school,mode,expected)
+  advance(12)
+  local before=#fontCalls
+  local extra=school==32 and 8 or 32
+  if id then cast('Wolf',id) else swing() end
+  advance(.032)
+  local function heal()
+   event('UNIT_COMBAT','player','HEAL','',opaque,mode=='wrong' and 2 or mode=='hidden' and opaque or extra)
+  end
+  if mode=='reverse' then heal(); pair(extra) end
+  if mode~='no primary' then pair(school) end
+  if mode~='reverse' then pair(extra,mode=='one') end
+  if mode=='surplus' then pair(extra) end
+  if mode=='late' then advance(.001) end
+  if mode~='missing' and mode~='reverse' then heal() end
+  if mode=='multiple heals' then heal() end
+  advance(.8)
+  assert(renderedHits(before)==expected,'leech '..(id or 'swing')..' '..mode..' saw '..renderedHits(before))
+ end
+ for _,sample in ipairs({{8406,16},{403,8},{585,2},{686,32},{1752,1},{5176,8},{3044,64},{879,2},{6572,1},{false,1}}) do
+  leech(sample[1],sample[2],'normal',2); leech(sample[1],sample[2],'reverse',2)
+ end
+ for _,mode in ipairs({'one','late','missing','wrong','hidden','surplus','multiple heals'}) do leech(8406,16,mode,1) end
+ leech(8406,16,'no primary',0)
+ threat.player.nameplate8=2; leech(8406,16,'contested',1)
+ threat.player.nameplate8=priorThreat
+ UnitIsTapDenied,UnitPlayerControlled,C_NamePlate.GetNamePlates=tap,controlled,all
+ C_Spell.IsSpellHarmful=originalHarmful
+ H.SetDisplayOption('selfHealing',playerHeals)
+ print('PASS: life-steal with melee, weapon strikes, direct spells, hidden heals and contested recipients')
+end
 -- The real Arcane Missiles rank is a four-tick channel. Use its observed
 -- player bar for speed and stop accepting impacts when the player cancels.
 do
@@ -1806,7 +2051,7 @@ do
   assert(renderedHits(before)==expected,'same-frame pair '..first..' expected '..expected..' got '..renderedHits(before))
  end
  replayPair(10947,1309636,32,0,0,.076,2)
- replayPair(10947,1309636,32,0,0,.076,0,true) -- restricted final position
+ replayPair(10947,1309636,32,0,0,.076,0,true) -- restricted group pair without independent credit
  local oldRestriction,oldCenter=oldPlate.IsAnchoringRestricted,oldPlate.GetCenter
  oldPlate.IsAnchoringRestricted=function() return false end
  oldPlate.GetCenter=function() return 410,220 end
@@ -1997,7 +2242,7 @@ C_Timer.After=originalAfter
 counts(function() swing(); cast('Wolf',123); now=now+.8; hit() end,1)
 counts(function() cast('Wolf',123); swing(); swing(); now=now+.8; hit() end,0)
 counts(function() cast('Wolf',123); swing(); now=now+.8; hit(); hit() end,0)
-counts(function() swing(); hit(); event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('PLAYER_TARGET_CHANGED') end,0)
+counts(function() swing(); hit(); event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('PLAYER_TARGET_CHANGED') end,1)
 counts(function() swing(); hit(); event('PLAYER_TARGET_CHANGED'); event('NAME_PLATE_UNIT_REMOVED','nameplate9') end,1)
 counts(function()
  swing(); hit(); event('PLAYER_TARGET_CHANGED'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
@@ -2146,7 +2391,121 @@ do
    assert(renderedHits(prior)==ticks,'revived shortened tail '..spell)
   end
   print('PASS: hidden channel events, same public bar and shortened ticks for priest, mage and warlock')
-  -- Overlapping ticks. A prior confirmed Plague and an observed channel each
+  -- A second pushback can put the partial tick before the last full
+  -- interval. Use actual UNIT_COMBAT reports with opaque amounts. Test
+  -- all generated targeted channel ranks against a same-school DoT.
+  do
+   local tracker=getmetatable(H.NewPeriodicTracker())
+   local finish=tracker.Finish
+   local channels,partials,others
+   function tracker:Finish(dot,removed)
+    local render=self.render
+    self.render=function(hit,...)
+     if hit.kind=='hit' and dot.index>0 then
+      if dot.rule.channel then channels=channels+1 else others=others+1 end
+      if hit.partial then partials=partials+1 end
+     end
+     return render(hit,...)
+    end
+    finish(self,dot,removed)
+    self.render=render
+   end
+   local function reset()
+    event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+    advance(31)
+    channels,partials,others=0,0,0
+   end
+   local function dual(school)
+    tickHit('nameplate8',school); tickHit('target',school)
+   end
+   local function shortened(spell,mode)
+    reset()
+    local rule=H.periodicSpells[spell]
+    local period,school=rule.period,rule.school
+    local dot=999991
+    H.periodicSpells[dot]={period=3*period,duration=9*period,school=school}
+    cast(secret,dot)
+    advance(3*period); dual(school)
+    advance(1.5*period)
+    local t,prior=now,#fontCalls
+    local from,to,bar=t,t+rule.duration,818
+    UnitChannelInfo=function()
+     return nil,nil,nil,from*1000,to*1000,nil,nil,spell,nil,nil,bar
+    end
+    local function update(length)
+     from,to=t-(rule.duration-length*period),t+length*period
+     event('UNIT_SPELLCAST_CHANNEL_UPDATE','player',opaque,opaque,bar)
+    end
+    local id='early-'..spell
+    event('UNIT_SPELLCAST_SENT','player',secret,id,spell)
+    event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell,bar)
+    advance(.81*period)
+    if mode~='no-intermediate' then update(rule.duration/period-.75) end
+    advance(.19*period)
+    if mode~='no-first' then dual(school) end
+    advance(.49*period)
+    if mode=='foreign-bar' then bar=819 end
+    update(1.5)
+    if mode=='repeat' then update(1.5) end
+    advance(.01*period)
+    UnitChannelInfo=function() end
+    if mode~='empty' then
+     dual(school)
+     if mode=='extra' then dual(school) end
+     if mode=='single-stream' then tickHit('target',school) else dual(school) end
+    end
+    advance(.35)
+    local positive=mode=='repeat' or mode=='both'
+    local first=mode=='no-first' and 0 or 1
+    assert(channels==first+(positive and 1 or 0) and partials==(positive and 1 or 0),
+      'short channel '..spell..' '..mode..' got '..channels..' partial '..partials)
+    assert(renderedHits(prior)==first+(positive and 2 or 0),'misattributed burst '..spell..' '..mode)
+    H.periodicSpells[dot]=nil
+   end
+   for spell in pairs(checked) do
+    shortened(spell,'repeat')
+    shortened(spell,'extra')
+   end
+   for _,mode in ipairs({'both','no-first','empty','foreign-bar','single-stream','no-intermediate'}) do
+    shortened(18807,mode)
+   end
+   -- Temple pull 451. A verified instant strike lands just before the
+   -- channel's expected third tick. Only the strike and DoT were reported.
+   reset()
+   cast(secret,10894)
+   advance(3); dual(32); advance(.059)
+   local t=now
+   UnitChannelInfo=function() return nil,nil,nil,t*1000,(t+3)*1000,nil,nil,18807,nil,nil,820 end
+   cast(secret,18807)
+   advance(1.011); dual(32); advance(1.002); dual(32)
+   advance(.931); dual(32)
+   advance(.023); UnitChannelInfo=function() end
+   local prior=#fontCalls
+   cast(secret,1309636); dual(32); advance(.3)
+   assert(channels==2 and others==2 and renderedHits(prior)==2,'terminal direct strike counted as a channel')
+   -- Stratholme pull 447. Two established DoTs, final channel tick
+   -- and an immediately following strike. Reject surplus reports.
+   for _,extra in ipairs({false,true}) do
+    reset()
+    cast(secret,10894); advance(3); dual(32); advance(.005); cast(secret,19280)
+    advance(2.995); dual(32); dual(32)
+    advance(.004); cast(secret,10947); advance(.005); dual(32)
+    t=now
+    UnitChannelInfo=function() return nil,nil,nil,t*1000,(t+3)*1000,nil,nil,18807,nil,nil,821 end
+    cast(secret,18807)
+    advance(1); dual(32); advance(1); dual(32)
+    advance(1); UnitChannelInfo=function() end
+    prior=#fontCalls
+    dual(32); dual(32); dual(32)
+    if extra then dual(32) end
+    advance(.05); cast(secret,1309636); dual(32); advance(.3)
+    assert(renderedHits(prior)==(extra and 0 or 4),'triple + strike '..renderedHits(prior))
+   end
+   reset()
+   tracker.Finish=finish
+   print('PASS: '..n..' twice-shortened channels with overlapping DoT and surplus reports, Temple and Stratholme bursts')
+  end
+  -- Pull 192. A prior confirmed Plague and an observed channel each
   -- have one tick, then two same-school reports ~33 ms apart and a final
   -- Mind Flay report after the bar vanishes. Dispatch through OnEvent.
   advance(25)
@@ -2210,6 +2569,179 @@ do
   event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
   print('PASS: debuff-first pairs for Priest and Warlock through the combat event handler')
   UnitChannelInfo=saved
+ end
+ -- Collision coverage through SENT, SUCCEEDED, both UNIT_COMBAT streams
+ -- and the normal display path. All payloads are opaque. Keep separate
+ -- cast IDs so two spells succeeding in a frame remain distinguishable.
+ do
+  local serial=0
+  local function send(spell,recipient)
+   serial=serial+1
+   local id='overlap-'..serial
+   event('UNIT_SPELLCAST_SENT','player',recipient or secret,id,spell)
+   event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell)
+  end
+  local function resetPlate()
+   event('NAME_PLATE_UNIT_REMOVED','nameplate8'); event('NAME_PLATE_UNIT_ADDED','nameplate8')
+   advance(1)
+  end
+  local function pair(dot,spell,school,mode,expected)
+   resetPlate()
+   local period=H.periodicSpells[dot].period
+   send(dot)
+   advance(period)
+   local first=#fontCalls
+   local function both()
+    tickHit('target',school); tickHit('nameplate8',school)
+   end
+   if mode=='ghoul' then
+    both(); advance(period); both(); advance(period); both(); advance(period)
+    assert(renderedHits(first)==3); first=#fontCalls
+    both(); advance(.061); send(spell); advance(.002); both()
+   elseif mode=='lead' then
+    both(); advance(.021); both(); advance(.012); send(spell)
+   elseif mode=='separate' then
+    tickHit('target',school); advance(.02); send(spell); tickHit('nameplate8',school)
+   elseif mode=='single-stream' then
+    send(spell); tickHit('target',school); tickHit('target',school)
+   elseif mode=='single' then
+    send(spell); both()
+   elseif mode=='triple' or mode=='fourth' then
+    send(spell); send(1309636); both(); both(); advance(.018); both()
+    if mode=='fourth' then both() end
+   elseif mode=='late' then
+    both(); advance(.02); both(); advance(.065); send(spell)
+   elseif mode=='same' then
+    tickHit('nameplate8',school); send(spell); tickHit('nameplate8',school)
+    tickHit('target',school); tickHit('target',school)
+   else
+    both(); advance(.023); send(spell,mode=='named' and 'Wolf' or nil); both()
+    if mode=='contested' then advance(.023); both() end
+    if mode=='reused' then resetPlate() end
+    if mode=='recast' then send(dot) end
+   end
+   advance(.85)
+   assert(renderedHits(first)==expected,mode..' overlap '..dot..'/'..spell..' expected '..expected..' saw '..renderedHits(first))
+  end
+  pair(10894,1309636,32,'ghoul',2)
+  pair(19280,10947,32,'same',2)
+  pair(589,8092,32,'lead',2)
+  pair(10894,10947,32,'triple',3)
+  pair(10894,10947,32,'single',1)
+  for _,mode in ipairs({'contested','separate','single-stream','late','fourth','reused','recast'}) do
+   pair(10894,10947,32,mode,0)
+  end
+  pair(11672,686,32,'projectile',0)
+  pair(772,12294,1,'named',2)
+  pair(1079,1082,1,'melee',2)
+  pair(703,1752,1,'same',2)
+  -- Two different debuffs with two successful direct spells. One
+  -- missing report or a fifth report must invalidate the whole burst.
+  for _,n in ipairs({3,4,5}) do
+   resetPlate()
+   local function both()
+    tickHit('target',32); tickHit('nameplate8',32)
+   end
+   send(10894); advance(3); both(); advance(.018); send(19280)
+   advance(2.982); local first=#fontCalls
+   both(); advance(.009); send(10947); send(1309636)
+   both(); both(); advance(.009)
+   if n>=4 then both() end
+   if n==5 then both() end
+   advance(.6)
+   assert(renderedHits(first)==(n==4 and 4 or 0),'incorrect count for a four-hit burst with '..n..' reports')
+  end
+  -- A synthetic tick of the correct school tests the generic rule for
+  -- every eligible rank. This does not grant real classes new spells.
+  local checked,schools=0,{}
+  assert(not H.periodicSpells[999999])
+  for _,family in ipairs({H.directSpellSchools,H.weaponSpellSchools}) do
+   for spell,school in pairs(family) do
+    if not H.periodicSpells[spell] and not H.projectileSpells[spell]
+       and not H.areaDamageSpells[spell] and not H.groundDamageSpells[spell]
+       and not H.utilitySpells[spell] and spell~=75 and spell~=5019 then
+     H.periodicSpells[999999]={school=school,duration=9,period=3}
+     pair(999999,spell,school,'rank',2)
+     pair(999999,spell,school,'contested',0)
+     checked=checked+1; schools[school]=true
+    end
+   end
+  end
+  resetPlate()
+  H.periodicSpells[999999]=nil
+  assert(checked>100 and schools[1] and schools[4] and schools[32])
+  print('PASS: '..checked..' direct and weapon entries with matching and contested synthetic ticks')
+  -- A second distinct non-projectile cast succeeds after the first
+  -- estimated hit settled, but inside the 300 ms general overlap guard.
+  -- Exercise every eligible direct rank using an independent synthetic
+  -- spell of the same school. No early, extra, or missing report can win.
+  local second=999998
+  assert(not H.directSpellSchools[second])
+  local function chain(spell,school,mode,expected)
+   resetPlate()
+   local prior=#fontCalls
+   send(spell)
+   if mode~='missing' then tickHit('target',school); tickHit('nameplate8',school) end
+   advance(.16)
+   if mode=='early' then tickHit('target',school); advance(.02) end
+   send(mode=='repeat' and spell or second)
+   if mode~='early' then tickHit('target',school); tickHit('nameplate8',school) end
+   if mode=='extra' then advance(.02); tickHit('target',school) end
+   advance(.4)
+   assert(renderedHits(prior)==expected,mode..' cast chain '..spell..' rendered '..renderedHits(prior))
+  end
+  local direct={}
+  for spell,school in pairs(H.directSpellSchools) do
+   if not H.periodicSpells[spell] and not H.projectileSpells[spell] and not H.weaponSpellSchools[spell]
+      and not H.areaDamageSpells[spell] and not H.groundDamageSpells[spell] and not H.utilitySpells[spell] then
+    direct[#direct+1]=spell
+   end
+  end
+  for _,spell in ipairs(direct) do
+   local school=H.directSpellSchools[spell]
+   H.directSpellSchools[second]=school
+   chain(spell,school,'settled',2)
+   chain(spell,school,'extra',1)
+   chain(spell,school,'early',1)
+  end
+  H.directSpellSchools[second]=32
+  chain(10947,32,'missing',0)
+  chain(10947,32,'repeat',1)
+  H.directSpellSchools[second]=nil
+  resetPlate()
+  assert(#direct>0)
+  print('PASS: '..#direct..' settled direct spell ranks, early and competing impacts')
+  -- A contested first tick stays hidden. Two later staggered, fully
+  -- corroborated DoT reports can restart the schedules across schools.
+  local function recoverDots(school,period,mode)
+   resetPlate()
+   local first,second=999991,999992
+   H.periodicSpells[first]={school=school,period=period,duration=period*5}
+   H.periodicSpells[second]={school=school,period=period,duration=period*5}
+   local function dual()
+    tickHit('nameplate8',school); tickHit('target',school)
+   end
+   local prior=#fontCalls
+   local gap=mode=='tooClose' and .05 or .1
+   send(first); advance(period); dual(); dual()
+   advance(gap); send(second)
+   advance(period-gap)
+   assert(renderedHits(prior)==0,'awarded disputed first tick')
+   dual()
+   if mode=='surplus' then dual() end
+   advance(gap)
+   if mode=='oneStream' then tickHit('target',school) else dual() end
+   advance(.4)
+   assert(renderedHits(prior)==(mode=='clean' and 2 or 0),'debuff recovery '..school..' '..mode..' '..renderedHits(prior))
+   H.periodicSpells[first],H.periodicSpells[second]=nil,nil
+  end
+  for _,school in ipairs({1,2,4,8,16,32,64}) do
+   for _,mode in ipairs({'clean','tooClose','oneStream','surplus'}) do
+    recoverDots(school,school==1 and 2 or 3,mode)
+   end
+  end
+  resetPlate()
+  print('PASS: disputed tick recovery and unrelated impacts across seven schools')
  end
  -- The same party matcher is exercised through real spell IDs for all nine
  -- classes. Every example includes a wrong-school event and alias reports.
@@ -2562,12 +3094,17 @@ local pending
 function StaticPopup_Show(id, _, _, action)
  pending=function() StaticPopupDialogs[id].OnAccept(nil,action) end
 end
-settingsPanel.scripts.OnShow()
+local beforeOpen=#frames
+SlashCmdList.GRINHITS('settings')
+assert(settingsPanel:IsVisible() and #frames==beforeOpen and not GrinSplatsTransferDialog)
 local previewTimer=ticker
 click('Position')
 assert(ticker==previewTimer and not previewTimer.cancelled)
 click('Profiles')
 assert(ticker==previewTimer and not previewTimer.cancelled)
+local profileCount=#frames
+click('Position'); click('Profiles')
+assert(#frames==profileCount and GrinSplatsTransferDialog)
 local page=titled('Export').parent
 local nameBox,menu
 for _,frame in ipairs(frames) do

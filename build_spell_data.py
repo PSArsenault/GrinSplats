@@ -111,6 +111,7 @@ def targeted_periodic(card, cards):
 def generate_combat(source):
     periodic, areas, direct_schools = defaultdict(set), defaultdict(set), defaultdict(set)
     weapons = defaultdict(set)
+    releases = defaultdict(set)
     projectiles, utility = set(), set()
     for directory in sorted(path for path in source.iterdir() if path.is_dir()):
         cards = class_cards(directory.glob("*.txt"))
@@ -143,6 +144,15 @@ def generate_combat(source):
             rule = targeted_periodic(card, cards)
             if rule:
                 periodic[rule + (family_id.get(spell, 0),)].add(spell)
+                # A targeted channel can launch a distinct damage spell on
+                # each tick. Keep the exact parent/child rank association.
+                if rule[4] and not rule[5]:
+                    for child in re.findall(r"^\s*E_APPLY_AURA A_PERIODIC_TRIGGER_SPELL\b[^\n]*?\btrigger=(\d+)\b", card, re.M):
+                        data = cards.get(int(child), "")
+                        damage = DIRECT.findall(data)
+                        if (school(data) == rule[0] and len(damage) == 1
+                                and "target=[6,0]" in damage[0] and not area_effect(damage[0])):
+                            releases[spell].add(int(child))
     if not periodic or not areas:
         raise ValueError("The input contains no class periodic or direct area effects")
     lines = [
@@ -159,6 +169,9 @@ def generate_combat(source):
         flags = ",".join(str(flag).lower() for flag in (direct, channel, owned))
         members = ",".join(map(str,sorted(ids)))
         lines.append(f"periodic({element},{period:g},{duration:g},{flags},{family or 'nil'},{{{members}}})")
+    lines.append("H.channelChildren={" + ",".join(
+        f"[{parent}]={next(iter(children))}" for parent, children in sorted(releases.items())
+        if len(children) == 1) + "}")
     lines += ["H.directSpellSchools={}", "local function direct(school,ids)",
               "    for _,id in ipairs(ids) do H.directSpellSchools[id]=school end", "end"]
     for element, ids in sorted(direct_schools.items()):

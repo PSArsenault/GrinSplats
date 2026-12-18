@@ -799,10 +799,7 @@ local function profileControls(page, settingsChanged)
     refresh()
 end
 
-function H.CreateSettings()
-    if panel then return end
-    panel = CreateFrame('Frame', nil, UIParent)
-    panel:Hide()
+local function buildControls()
     label(panel, 'GrinSplats', 16, -16, 'GameFontNormalLarge')
     local sidebar = CreateFrame('Frame', nil, panel)
     sidebar:SetPoint('TOPLEFT', 374, -54)
@@ -894,7 +891,6 @@ function H.CreateSettings()
         tabs[name] = tab
     end
     selectSection(sections[1][1], sections[1][2])
-    panel:SetScript('OnShow', refresh)
     H.RefreshGroupSettings = function()
         if panel:IsVisible() then refresh() end
     end
@@ -903,6 +899,19 @@ function H.CreateSettings()
         StaticPopup_Hide(resetDialog)
         if profilesBuilt then StaticPopup_Hide(profileDialog) end
         closePreview()
+    end)
+    return refresh
+end
+
+function H.CreateSettings()
+    if panel then return end
+    panel = CreateFrame('Frame', nil, UIParent)
+    panel:Hide()
+    -- The category must exist at login. Both entry points show this same panel.
+    local refresh
+    panel:SetScript('OnShow', function()
+        if not refresh then refresh = buildControls() end
+        refresh()
     end)
     if Settings and Settings.RegisterCanvasLayoutCategory then
         category = Settings.RegisterCanvasLayoutCategory(panel, 'GrinSplats')

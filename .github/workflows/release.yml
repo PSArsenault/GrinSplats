@@ -6,9 +6,12 @@ on:
     tags: ['v[0-9]*.[0-9]*.[0-9]*']
     paths:
       - 'GrinHits/**'
+      - 'beta/Support.lua'
       - '.github/workflows/release.yml'
       - 'release.py'
       - 'test_hits.py'
+      - 'test_beta_support.py'
+      - 'test_release_isolation.py'
 
 permissions:
   contents: read
@@ -29,6 +32,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install lupa==2.6
+      - name: Check support capture and channel isolation
+        run: python -m unittest test_release_isolation test_beta_support
       - name: Build and test the packaged addon
         env:
           RELEASE_REF: ${{ github.event_name == 'pull_request' && 'main' || github.ref_name }}

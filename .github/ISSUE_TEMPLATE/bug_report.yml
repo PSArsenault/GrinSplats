@@ -79,8 +79,8 @@
       "type": "textarea",
       "id": "evidence",
       "attributes": {
-        "label": "Lua error or redacted screenshot (optional)",
-        "description": "Paste the full error if available. Remove names, BattleTags and mail contents; do not upload SavedVariables."
+        "label": "Lua error, redacted screenshot or beta report (optional)",
+        "description": "If you recorded a beta report, use /grinsplats debug export before reloading and review the text before sharing. Remove names, BattleTags and private details. Never upload SavedVariables or raw combat logs."
       }
     },
     {

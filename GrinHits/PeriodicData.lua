@@ -120,6 +120,7 @@ periodic(64,1,6,false,true,false,10797,{10797,19296,19299,19302,19303,19304,1930
 periodic(64,3,9,true,false,false,8921,{8921})
 periodic(64,3,12,true,false,false,nil,{20690,21669,429823})
 periodic(64,3,12,true,false,false,8921,{8924,8925,8926,8927,8928,8929,9833,9834,9835})
+H.channelChildren={[5143]=7268,[5144]=7269,[5145]=7270,[8416]=8419,[8417]=8418,[10211]=10273,[10212]=10274,[15735]=15736,[15790]=15791,[22272]=22273,[25345]=25346}
 H.directSpellSchools={}
 local function direct(school,ids)
     for _,id in ipairs(ids) do H.directSpellSchools[id]=school end

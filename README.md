@@ -42,6 +42,8 @@ Include the addon version, group mode, and experimental-filter setting in a bug 
 
 ## Report a problem or request help
 
+**Beta testers** can use `/grinsplats debug on` to record a short example. Reproduce the issue, then use `/grinsplats debug export` **before reloading**. Copy and review the selected text. Sharing is optional. See the [beta report instructions](.github/SUPPORT.md#optional-beta-report) for limits and privacy details.
+
 Use the [issue forms](https://github.com/PSArsenault/GrinSplats/issues/new/choose) for bugs, feature requests and questions. See [support guidance](.github/SUPPORT.md) for details and privacy precautions. CurseForge comments are for casual feedback.
 
 ## Name and command compatibility

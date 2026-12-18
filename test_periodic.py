@@ -227,6 +227,29 @@ do
  bind(); advance(start+.01); advance(start+1); assert(hit(enemy1,'target',32))
  advance(start+1.02); assert(hit(enemy1,'target',32)); advance(start+1.2)
  assert(#damage==base,'competing reports earned a recovered tick')
+ -- The public timing still belongs to a completed channel on
+ -- the first frame. One delayed retry, cancelled by a stop or plate reuse.
+ for _,mode in ipairs({'fresh','stale','stop','reuse','pause','conflict'}) do
+  bind()
+  local reads=0
+  UnitChannelInfo=function()
+   reads=reads+1
+   local t=(reads==1 or mode=='stale') and start-4 or start
+   return nil,nil,nil,t*1000,(t+3)*1000,nil,nil,18807,nil,nil,mode=='conflict' and 77 or 12
+  end
+  advance(start+.033)
+  if mode=='stop' then h:Channel('UNIT_SPELLCAST_CHANNEL_STOP','tracked',18807) end
+  if mode=='reuse' then enemy1.unit='nameplate9' end
+  if mode=='pause' then h:Pause() end
+  advance(start+.09); advance(start+.20)
+  enemy1.unit='nameplate1'
+  assert(reads==((mode=='fresh' or mode=='stale') and 2 or 1),'unexpected retry '..mode)
+  advance(start+1)
+  assert(hit(enemy1,'target',32)==(mode=='fresh'),'stale timing recovered '..mode)
+  advance(start+1.18)
+ end
+ base=base+1
+ assert(#damage==base)
  -- Public pushback update, 1 s, 2 s and one real report near 2.25 s.
  -- STOP alone must never create the partial slot or reopen the old tail.
  local function shortened(update,collision)
@@ -281,8 +304,15 @@ do
   advance(start+3); assert(hit(enemy1,'target',32)); advance(start+3.2)
   advance(start+4)
   UnitChannelInfo=function() return nil,nil,nil,(start+4)*1000,(start+7)*1000,nil,nil,18807,nil,nil,12 end
-  h:Bind(enemy1,18807,'tracked',true,12); advance(start+4.01)
+  h:Bind(enemy1,18807,'tracked',true,12)
+  if mode=='changed-bar' or mode=='public-start' then
+   h:Channel('UNIT_SPELLCAST_CHANNEL_START','tracked',18807,nil,nil,12)
+  end
+  advance(start+4.01)
   advance(start+5); assert(hit(enemy1,'target',32)); advance(start+5.15)
+  if mode=='changed-bar' then
+   UnitChannelInfo=function() return nil,nil,nil,(start+4)*1000,(start+7)*1000,nil,nil,18807,nil,nil,13 end
+  end
   assert(#damage==prior+2)
   advance(start+(early and 5.935 or 6.002))
   assert(hit(enemy1,'target',32,91))
@@ -292,9 +322,10 @@ do
   end
   if mode=='already-paused' then h:Pause() end
   if mode~='single' then
-   advance(start+(mode=='same' and 6.002 or mode=='later' and 6.075 or 6.035))
+   advance(start+((mode=='same' or mode=='incomplete' or mode=='extra') and 6.002 or mode=='near' and 6.003 or mode=='later' and 6.075 or 6.035))
    assert(hit(enemy1,'nameplate1',32,73))
-   if mode~='aliases' then assert(hit(enemy1,'target',32,73)) end
+   if mode~='aliases' and mode~='incomplete' then assert(hit(enemy1,'target',32,73)) end
+   if mode=='extra' then assert(hit(enemy1,'target',32,16)) end
   end
   if mode=='third' then advance(start+6.06); assert(hit(enemy1,'target',32,11)) end
   if mode=='paused' then h:Pause() end
@@ -302,20 +333,73 @@ do
   if mode=='reused' then enemy1.unit='nameplate9' end
   advance(start+6.25)
   enemy1.unit='nameplate1'
-  if mode=='both' or mode=='later' or mode=='reversed' then
+  if mode=='both' or mode=='later' or mode=='reversed' or mode=='same' or mode=='near' or mode=='public-start' then
    assert(#damage==prior+4 and damage[prior+3].amount==91 and damage[prior+4].amount==73,mode)
    UnitChannelInfo=function() end
-   advance(start+7.004); assert(hit(enemy1,'target',32)); advance(start+7.2)
+   advance(start+7.004); assert(hit(enemy1,'target',32)); advance(start+7.3)
    assert(#damage==prior+5,'lost terminal tick after resolving overlap')
   else assert(#damage==prior+2,'pair must stay ambiguous '..mode) end
  end
- for _,mode in ipairs({'both','later','reversed','single','same','aliases','third','paused','removed','reused'}) do
+ for _,mode in ipairs({'both','later','reversed','single','same','near','extra','incomplete','aliases','third','paused','removed','reused','changed-bar','public-start'}) do
   overlap(mode)
  end
  -- Pending debuff before the first shared frame. Never promote a slot
  -- whose hit was already cancelled, or treat a delayed alias as two hits.
  for _,mode in ipairs({'both','reversed','aliases','third','paused','removed','reused','already-paused','already-contested'}) do
   overlap(mode,true)
+ end
+ -- Two distinct debuffs (including a first tick) need two independent
+ -- reports and a confirmed prior tick. A third impact remains contested.
+ H.periodicSpells[172]={school=32,period=3,duration=18,family=172}
+ H.periodicSpells[6222]={school=32,period=3,duration=18,family=172}
+ local function debuffs(mode)
+  h:Clear(); local start=now; local before=#damage
+  h:Bind(enemy1,172,'A',true)
+  advance(start+3); hit(enemy1,'target',32,47); advance(start+3.20)
+  assert(#damage==before+1)
+  -- Backdate the second cast relative to the next prospective tick
+  -- by using a public owned schedule, just like an aura update.
+  h:Attach(enemy1,19280,H.periodicSpells[19280],start+3.02,start+27.02,3,true)
+  advance(start+6); hit(enemy1,'target',32,71)
+  if mode~='split' then hit(enemy1,'nameplate1',32,71) end
+  if mode~='single' then
+   advance(start+(mode=='same' and 6 or 6.018))
+   hit(enemy1,'nameplate1',32,55)
+   if mode~='split' then hit(enemy1,'target',32,55) end
+  end
+  if mode=='third' then advance(start+6.065); hit(enemy1,'target',32,19) end
+  if mode=='pause' then h:Pause() end
+  if mode=='reuse' then enemy1.unit='nameplate9' end
+  if mode=='remove' then h:Remove('nameplate1',nil,true) end
+  if mode=='refresh' then h:Bind(enemy1,6222,'refresh',true) end
+  advance(start+6.31); enemy1.unit='nameplate1'
+  if mode=='both' then
+   assert(#damage==before+3 and damage[before+2].amount+damage[before+3].amount==126)
+   assert(h.cadence and #h.cadence.debuff.samples==1,'overlap trained the timing clock')
+  else assert(#damage==before+1,'debuff overlap '..mode) end
+ end
+ for _,mode in ipairs({'both','same','split','third','single','pause','reuse','remove','refresh'}) do debuffs(mode) end
+ -- Repeated debuffs on one recipient. Two established schedules can
+ -- use simultaneous reports. A single stream or extra hit is insufficient.
+ for _,mode in ipairs({'both','one','extra','reverse'}) do
+  h:Clear(); local stamp=now; local before=#damage
+  h:Bind(enemy1,172,'A',true)
+  advance(stamp+3); hit(enemy1,'target',32,10); advance(stamp+3.2)
+  h:Attach(enemy1,19280,H.periodicSpells[19280],stamp+3.02,stamp+27.02,3,true)
+  advance(stamp+6); hit(enemy1,'target',32,71)
+  advance(stamp+6.018); hit(enemy1,'target',32,55); advance(stamp+6.3)
+  assert(#damage==before+3)
+  advance(stamp+9)
+  hit(enemy1,'nameplate1',32,45); hit(enemy1,'nameplate1',32,64)
+  if mode~='one' then
+   hit(enemy1,'target',32,mode=='reverse' and 64 or 45)
+   hit(enemy1,'target',32,mode=='reverse' and 45 or 64)
+  end
+  if mode=='extra' then hit(enemy1,'target',32,53) end
+  advance(stamp+9.3)
+  if mode=='both' or mode=='reverse' then
+   assert(#damage==before+5 and damage[before+4].amount+damage[before+5].amount==109)
+  else assert(#damage==before+3,'unverified DoT pair '..mode) end
  end
 end
 """)

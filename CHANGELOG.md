@@ -1,5 +1,28 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.11
+
+### Combat feedback
+
+- Delayed main-hand and off-hand swings can now match the original enemy, including when a target change follows the hit. A melee opener that kills immediately can also show with the personal filter off.
+- The experimental **Only my outgoing damage** filter can separate overlapping debuffs, direct hits and shortened channels when the reports agree. It also handles quick recasts and delayed projectiles from Arcane Missiles.
+- In solo play, a matching player channel bar can recover missed starts for Blizzard, Hurricane, Rain of Fire and Volley. A simultaneous self-heal can help confirm a separate life-steal hit on an uncontested enemy.
+- Final hits can finish fading on the original nameplate or at its last readable position. When the game identifies your kill, GrinSplats can match it to an otherwise unclaimed hit without drawing the same number twice.
+- The personal filter still makes estimates. Missing combat information can hide hits, and another player's damage can look like yours on shared targets.
+
+### Performance
+
+- Area attacks check each new recipient's nameplate once during matching. If the channel bar disappears, nearby enemies share one failed check until the next frame or player channel event.
+- GrinSplats loads settings controls the first time you open the panel. Disabled group modes skip combat-report nameplate lookups.
+- Repeated hits reuse fonts, colors, sizes and positioning when they match. Animations still run every frame during fades.
+- Combat reports shared by direct and periodic attacks reuse the same result. Stopping or clearing a support recording cancels its timer.
+
+### Optional support reports
+
+- Type **/grinsplats debug on**, reproduce the issue, then type **/grinsplats debug export** before reloading. Review the selected text and copy it if you want to share it. Nothing is sent automatically.
+- Recording starts only on request. It stops after three minutes or 600 events. Use **/grinsplats debug off** to stop early, **status** to check progress or **clear** to discard the report.
+- The report omits character names, GUIDs, chat, damage amounts and profile contents. GrinSplats leaves WoW combat logging and its advanced setting untouched on the beta.
+
 ## 0.6.19-beta.10
 
 ### Preview fonts before choosing one
