@@ -1,5 +1,22 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.12
+
+### Combat fixes
+
+- Fixed a recurring Lua error when checking pet targets in a group. GrinSplats now compares those targets against visible nameplates without asking the nameplate API to look up a pet target directly.
+- Improved matching for consecutive ranged shots, delayed projectiles and life-steal effects that land alongside a weapon or spell hit.
+- Improved the final ticks of shortened channels and damage-over-time effects. When WoW identifies another player as the killer, the filter rejects a matching tick on that enemy.
+
+### Spreading damage over time
+
+- Across classes, the personal filter can track shortened copies of your debuffs when the game confirms ownership and timing on both enemies.
+- All six ranks of Devouring Plague can also use evidence from the original target's death. If party targets are hidden, GrinSplats waits for repeated matching ticks or matching self-heals. Competing hits or changes in the affected enemies can stop the match.
+
+**Only my outgoing damage** remains experimental. On shared targets, the game can hide who caused a hit. You may still miss some ticks or see another player's damage.
+
+For a bug report, use `/grinsplats debug on` to start an optional support capture. This beta leaves combat logging under your control.
+
 ## 0.6.19-beta.11
 
 ### Combat feedback

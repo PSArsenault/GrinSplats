@@ -130,7 +130,7 @@ function UnitCanAssist() return false end
 threat={player={target=1},pet={}}
 function UnitThreatSituation(who,unit) return threat[who][unit] end
 function UnitAffectingCombat(unit) return unit=='target' or unit=='nameplate8' end
-function UnitExists(unit) return unit=='pet' and hasPet==true end
+function UnitExists(unit) return (unit=='pet' and hasPet==true) or (plates and plates[unit]~=nil) end
 function UnitPlayerOrPetInParty(unit) return unit==partyUnit end
 function UnitPlayerOrPetInRaid(unit) return unit==raidUnit end
 C_Timer={After=function(_,f) timerQueue[#timerQueue+1]=f end}
@@ -167,7 +167,10 @@ local function plate(token)
  return {namePlateUnitToken=token,IsForbidden=function() return false end,IsShown=function() return true end}
 end
 plates={player=plate('nameplate2'),target=plate('nameplate1')}
-C_NamePlate={GetNamePlateForUnit=function(unit) return plates[unit] end}
+C_NamePlate={GetNamePlateForUnit=function(unit)
+ assert(unit=='target' or not unit:match('target$'),'invalid compound nameplate lookup: '..unit)
+ return plates[unit]
+end}
 ''')
 lua.execute((root/'GrinHits/BlizzardText.lua').read_text(),'GrinHits',ns)
 lua.execute('''
@@ -211,6 +214,7 @@ StaticPopupDialogs={}
 lua.execute('''
 assert(SLASH_GRINHITS3=='/grinsplats')
 local dispatch=frames[1].scripts.OnEvent
+function UnitGUID() return nil end -- register PARTY_KILL, default to unavailable identities
 dispatch(frames[1],'ADDON_LOADED','GrinHits')
 assert(settingsCategory and settingsPanel.hidden and settingsPanel.scripts.OnShow)
 assert(not H.RefreshGroupSettings and not StaticPopupDialogs.GRINHITS_RESET_SETTINGS)
@@ -1023,7 +1027,7 @@ function UnitCanAssist(_,unit) return unit=='nameplate9' end
 local mobVictim
 function UnitIsUnit(unit,other)
  if unit=='nameplate8target' then return other==mobVictim end
- return unit==other
+ return unit==other or (plates[unit]~=nil and plates[unit]==plates[other])
 end
 local function watch(unit)
  plates[unit]={namePlateUnitToken=unit,IsShown=function() return true end,IsForbidden=function() return false end}
@@ -1713,6 +1717,147 @@ do
  for _,mode in ipairs({'one','late','missing','wrong','hidden','surplus','multiple heals'}) do leech(8406,16,mode,1) end
  leech(8406,16,'no primary',0)
  threat.player.nameplate8=2; leech(8406,16,'contested',1)
+ threat.player.nameplate8=3
+ -- Solo secondary wounds can precede or follow the confirmed hit. The
+ -- self-heal is still simultaneous with the secondary, even if hidden.
+ local function split(id,school,delta,healSchool,expected,mode)
+  advance(12)
+  local before=#fontCalls
+  local extra=H.SchoolMatches(school,32) and (H.SchoolMatches(school,8) and 2 or 8) or 32
+  if id=='ranged' then event('PLAYER_SWING',1.7,2)
+  elseif id=='paired' then cast('Wolf',5019); event('PLAYER_SWING',1.7,2)
+  elseif id=='area' then cast('',1449)
+  elseif id then cast('Wolf',id) else swing() end
+  advance(.005)
+  local function proc()
+   pair(extra,mode=='one')
+   if healSchool then event('UNIT_COMBAT','player','HEAL','',opaque,healSchool) end
+   if mode=='surplus' then pair(extra) end
+  end
+  if delta<0 then proc(); advance(-delta) end
+  pair(school)
+  if delta>=0 then advance(delta); proc() end
+  advance(4)
+  assert(renderedHits(before)==expected,'split '..tostring(id)..' '..delta..' '..tostring(mode)..' saw '..renderedHits(before))
+ end
+ local ranks=0
+ for _,family in ipairs({H.directSpellSchools,H.weaponSpellSchools}) do
+  for id,school in pairs(family) do
+   if not H.periodicSpells[id] and not H.areaDamageSpells[id] and not H.groundDamageSpells[id]
+       and not H.utilitySpells[id] and id~=75 and id~=5019 then
+    local healSchool=H.SchoolMatches(school,32) and (H.SchoolMatches(school,8) and 2 or 8) or 1
+    split(id,school,-.033,healSchool,2)
+    split(id,school,.033,healSchool,2)
+    ranks=ranks+1
+   end
+  end
+ end
+ for _,id in ipairs({false,'ranged','paired','area'}) do
+  local school=id and 64 or 1
+  for _,d in ipairs({-.050,-.033,.033,.050}) do split(id,school,d,1,2) end
+  for _,d in ipairs({-.051,.051}) do split(id,school,d,1,1) end
+  split(id,school,.033,nil,1)
+  split(id,school,.033,opaque,1)
+  split(id,school,.033,16,1)
+  split(id,school,.033,1,1,'one')
+  split(id,school,.033,1,1,'surplus')
+  threat.player.nameplate8=2
+  split(id,school,.033,1,id=='area' and 0 or 1)
+  threat.player.nameplate8=3
+ end
+ -- Target and plate sometimes report the schools in opposite orders.
+ for _,id in ipairs({8406,'ranged','area'}) do
+  advance(12)
+  local before=#fontCalls
+  if id=='ranged' then event('PLAYER_SWING',1.7,2)
+  elseif id=='area' then cast('',1449)
+  else cast('Wolf',id) end
+  local school=id==8406 and 16 or 64
+  event('UNIT_COMBAT','target','WOUND','',opaque,school)
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,32)
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,school)
+  event('UNIT_COMBAT','target','WOUND','',opaque,32)
+  event('UNIT_COMBAT','player','HEAL','',opaque,1)
+  advance(.8)
+  assert(renderedHits(before)==2,'crossed aliases '..id)
+ end
+ -- An expired attack must not claim the next area proc. Nor can an
+ -- unconfirmed proc take the impact from a later direct cast.
+ advance(12); swing(); advance(1)
+ local before=#fontCalls
+ cast('',1449); pair(32); event('UNIT_COMBAT','player','HEAL','',opaque,1)
+ advance(.033); pair(64); advance(.3)
+ assert(renderedHits(before)==2,'stale melee action')
+ advance(12); before=#fontCalls
+ cast('',1449); advance(.02); pair(32); advance(.01); cast('Wolf',686); advance(.3)
+ assert(renderedHits(before)==1,'unconfirmed proc must not consume a direct impact')
+ assert(ranks>600)
+ print('PASS: split life-steal in both orders for '..ranks..' direct and weapon entries, swings, ranged, area and controls')
+ -- Afternoon mage capture: a clean ranged shot, then two schools at
+ -- +523 ms. Only the first shot's school has evidence without a heal.
+ do
+  local oldID,oldSlot,oldAuto=GetInventoryItemID,INVSLOT_RANGED,C_Spell.IsRangedAutoAttackSpell
+  local item
+  INVSLOT_RANGED=18
+  GetInventoryItemID=function(unit,slot) assert(unit=='player' and slot==18); return item end
+  C_Spell.IsRangedAutoAttackSpell=function(id) return id==890123 end
+  local function trial(id,school,mode,expected)
+   advance(10)
+   item=mode=='unknown item' and opaque or 830
+   local secondary=school==32 and 8 or 32
+   local function aliases(mask,value)
+    event('UNIT_COMBAT','nameplate8','WOUND','',value,mask)
+    event('UNIT_COMBAT','target','WOUND','',value,mask)
+   end
+   if mode=='contested prior' then threat.player.nameplate8=2 end
+   event('UNIT_SPELLCAST_SENT','player','Wolf','autoA',id)
+   event('UNIT_SPELLCAST_SUCCEEDED','player','autoA',id)
+   event('PLAYER_SWING',2,2)
+   advance(.707); aliases(school,73); advance(.1)
+   threat.player.nameplate8=3
+   if mode=='swap' then event('PLAYER_EQUIPMENT_CHANGED',18,true) end
+   if mode=='different item' then item=831 end
+   if mode=='switch' then event('PLAYER_TARGET_CHANGED') end
+   if mode=='contamination' then aliases(2,77) end
+   if mode=='contested' then threat.player.nameplate8=2 end
+   if mode=='combat ended' then event('PLAYER_REGEN_ENABLED') end
+   advance(mode=='expired' and 4 or 1.108)
+   local before=#fontCalls
+   if mode=='swing first' then event('PLAYER_SWING',2,2) end
+   if mode~='no success' then
+    local key=mode=='reused' and 'autoA' or mode=='hidden ID' and opaque or 'autoB'
+    local spell=mode=='other spell' and (id==75 and 5019 or 75) or id
+    event('UNIT_SPELLCAST_SUCCEEDED','player',key,spell)
+   end
+   if mode~='swing first' then event('PLAYER_SWING',2,2) end
+   advance(mode=='late' and 1.5 or .523)
+   if mode=='reverse' then aliases(secondary,35) end
+   aliases(mode=='wrong school' and 4 or school,85)
+   if mode~='reverse' then aliases(secondary,35) end
+   if mode=='third' then aliases(2,99) end
+   if mode=='heal' then event('UNIT_COMBAT','player','HEAL','',opaque,secondary) end
+   if mode=='hidden heal' then event('UNIT_COMBAT','player','HEAL','',opaque,opaque) end
+   advance(4)
+   local shown={}
+   for i=before+1,#fontCalls do
+    local v=fontCalls[i]
+    if v==85 or v==35 or v==99 then shown[#shown+1]=v end
+   end
+   assert(table.concat(shown,',')==expected,'mixed shot '..id..' '..mode..' saw '..table.concat(shown,','))
+   threat.player.nameplate8=3
+  end
+  for _,id in ipairs({5019,75,890123}) do
+   local mask=id==5019 and 64 or id==75 and 1 or 16
+   for _,mode in ipairs({'normal','reverse','swing first','hidden heal'}) do trial(id,mask,mode,'85') end
+   trial(id,mask,'heal','85,35')
+   for _,mode in ipairs({'no success','reused','hidden ID','other spell','unknown item','swap','different item',
+       'switch','contamination','contested','contested prior','combat ended','expired','late','wrong school','third'}) do
+    trial(id,mask,mode,'')
+   end
+  end
+  GetInventoryItemID,INVSLOT_RANGED,C_Spell.IsRangedAutoAttackSpell=oldID,oldSlot,oldAuto
+  print('PASS: 63 consecutive-shot scenarios, exact weapon marker, school conflicts and stale evidence')
+ end
  threat.player.nameplate8=priorThreat
  UnitIsTapDenied,UnitPlayerControlled,C_NamePlate.GetNamePlates=tap,controlled,all
  C_Spell.IsSpellHarmful=originalHarmful
@@ -1772,6 +1917,89 @@ do
  end
  grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',partyEnabled)
  C_Spell.IsSpellHarmful=harmful
+end
+-- Dec 18 party trace. Exercise the same handlers for all applicable
+-- projectile ranks. Amounts are opaque and must never be compared.
+do
+ local harmful,size,guid,enabled=C_Spell.IsSpellHarmful,GetNumGroupMembers,UnitGUID,GrinHitsCharDB.useParty
+ local members=2
+ GetNumGroupMembers=function() return members end
+ C_Spell.IsSpellHarmful=function() return true end
+ H.SetDisplayOption('useParty',true); grouped=true; event('GROUP_ROSTER_UPDATE')
+ local function launch(id,spell)
+  event('UNIT_SPELLCAST_SENT','player','Wolf',id,spell)
+  event('UNIT_SPELLCAST_SUCCEEDED','player',id,spell)
+ end
+ local function wound(school,only)
+  event('UNIT_COMBAT','nameplate8','WOUND','',opaque,school)
+  if not only then event('UNIT_COMBAT','target','WOUND','',opaque,school) end
+ end
+ local n=0
+ for id in pairs(H.projectileSpells) do
+  local s=H.directSpellSchools[id]
+  if s and (s==1 or s==2 or s==4 or s==8 or s==16 or s==32 or s==64)
+    and not H.weaponSpellSchools[id] and not H.periodicSpells[id] and not H.areaDamageSpells[id]
+    and not H.groundDamageSpells[id] and not H.utilitySpells[id] then
+   advance(2); local before=#fontCalls
+   launch('late',id); advance(1.147); wound(s); advance(.4)
+   assert(renderedHits(before)==1,'isolated projectile '..id)
+   advance(2); before=#fontCalls
+   launch('late',id); advance(.81); wound(s); advance(.08); wound(s); advance(.7)
+   assert(renderedHits(before)==0,'contested projectile '..id)
+   n=n+1
+  end
+ end
+ assert(n>20)
+ for _,case in ipairs({'two','split','bothLate','sameFrame','sameSpell','thirdHit','thirdCast','wrongAlias',
+    'absentAlias','targetLoss','expired','shared','pet','ownPet','larger','secret','estimate','unrelated'}) do
+  advance(3); local before=#fontCalls
+  members=case=='larger' and 5 or 2
+  if case=='estimate' then cast('',8406) else launch('first',8406) end
+  local pair=case=='two' or case=='split' or case=='bothLate' or case=='sameFrame' or case=='sameSpell'
+    or case=='thirdHit' or case=='thirdCast' or case=='absentAlias'
+  if pair then launch('second',case=='sameSpell' and 8406 or 400640) end
+  if case=='thirdCast' then launch('third',116) end
+  if case=='targetLoss' then event('PLAYER_TARGET_CHANGED') end
+  if case=='shared' then plates.party1target=plates.target end
+  if case=='pet' then plates.partypet1target=plates.target end
+  if case=='ownPet' then plates.pettarget=plates.target end
+  if pair then
+   advance(case=='split' and .521 or case=='bothLate' and .723 or .380); wound(16)
+   if case~='sameFrame' then advance(case=='split' and .144 or .135) end
+   wound(16,case=='absentAlias')
+   if case=='thirdHit' then advance(.06); wound(16) end
+  else
+   advance(case=='expired' and 1.211 or .981)
+   wound(case=='secret' and opaque or 16,case=='wrongAlias')
+   if case=='wrongAlias' then event('UNIT_COMBAT','target','WOUND','',opaque,32) end
+   if case=='unrelated' then wound(32) end
+  end
+  advance(1.6)
+  local expected=({two=2,split=2,bothLate=2,unrelated=1})[case] or 0
+  assert(renderedHits(before)==expected,case..' projectile displays '..renderedHits(before))
+  plates.party1target,plates.partypet1target,plates.pettarget=nil,nil,nil
+ end
+ members=2
+ for _,case in ipairs({'match','wrong','secret','changed','foreign','late','conflict','wrongSchool'}) do
+  advance(3); local before=#fontCalls
+  local victim='victim'
+  UnitGUID=function(unit)
+   if unit=='player' then return 'me' end
+   if unit=='nameplate8' then return case=='secret' and opaque or victim end
+  end
+  launch('last',8406); advance(.301)
+  event('PARTY_KILL',case=='foreign' and 'other' or 'me',case=='wrong' and 'other' or victim)
+  plates.target=nil; event('PLAYER_TARGET_CHANGED')
+  if case=='changed' then victim='replacement' end
+  advance(case=='late' and .095 or .045); wound(case=='wrongSchool' and 32 or 16,true)
+  if case=='conflict' then wound(16,true) end
+  advance(.208); event('NAME_PLATE_UNIT_REMOVED','nameplate8'); advance(.8)
+  assert(renderedHits(before)==(case=='match' and 1 or 0),case..' delayed credit')
+  plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+ end
+ print('PASS: '..n..' projectile ranks, paired casts, competing reports and delayed public kill credit')
+ C_Spell.IsSpellHarmful,GetNumGroupMembers,UnitGUID=harmful,size,guid
+ grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',enabled)
 end
 -- Bloodfury recording: a Frostbolt and a Shadow proc landed together.
 do
@@ -2020,7 +2248,7 @@ do
  end
  -- BRD, Emperor. Two cast successes and both alias pairs share one UI
  -- frame. A different player's channel tick arrives 76 ms later.
- local function replayPair(first,second,school,spacing,firstImpact,third,expected,remove)
+ local function replayPair(first,second,school,spacing,firstImpact,third,expected,remove,gap,omitEcho)
   advance(4)
   local before=#fontCalls
   local a,b='pair1','pair2'
@@ -2036,7 +2264,8 @@ do
   end
   both('nameplate8')
   if third then
-   both('target')
+   if gap then advance(gap) end
+   if omitEcho then tickHit('target',school) else both('target') end
    if third>0 then advance(third) end
    both('nameplate8')
   end
@@ -2051,6 +2280,12 @@ do
   assert(renderedHits(before)==expected,'same-frame pair '..first..' expected '..expected..' got '..renderedHits(before))
  end
  replayPair(10947,1309636,32,0,0,.076,2)
+ -- Two direct spells on adjacent frames and a later same-school proc.
+ replayPair(10947,1309636,32,.004,0,.035,2,false,.001)
+ replayPair(10947,1309636,32,.016,0,.032,2)
+ replayPair(10947,1309636,32,.004,0,.035,0,false,.001,true)
+ replayPair(10947,1309636,32,.004,0,.035,0,false,.012)
+ replayPair(10947,1309636,32,.004,0,.012,0,false,.001)
  replayPair(10947,1309636,32,0,0,.076,0,true) -- restricted group pair without independent credit
  local oldRestriction,oldCenter=oldPlate.IsAnchoringRestricted,oldPlate.GetCenter
  oldPlate.IsAnchoringRestricted=function() return false end
@@ -2077,6 +2312,412 @@ do
  assert(renderedHits(early)==0,'pre-existing candidate given pair priority')
  grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',oldParty)
  C_Spell.IsSpellHarmful,GetNumGroupMembers,threat.player.target=oldHarmful,oldMembers,oldThreat
+end
+-- Recreate the Shaper's Terrace spread via public event handlers. No death
+-- or recipient report by itself can authorize the transfer.
+do
+ local oldDead,oldCount,oldHarmful,oldParty=UnitIsDead,GetNumGroupMembers,C_Spell.IsSpellHarmful,GrinHitsCharDB.useParty
+ local oldTap,oldControl=UnitIsTapDenied,UnitPlayerControlled
+ GetNumGroupMembers=function() return 5 end
+ UnitIsTapDenied=function() return false end
+ UnitPlayerControlled=function() return false end
+ C_Spell.IsSpellHarmful=function() return true end
+ H.SetDisplayOption('useParty',true); grouped=true; event('GROUP_ROSTER_UPDATE')
+ for _,unit in ipairs({'nameplate51','nameplate52','nameplate53'}) do
+  plates[unit]={namePlateUnitToken=unit,IsShown=function() return true end,IsForbidden=function() return false end}
+  event('NAME_PLATE_UNIT_ADDED',unit)
+ end
+ local function spreadCase(spell,case,expected)
+  advance(40)
+  local school=H.periodicSpells[spell].school
+  local dead=false
+  UnitIsDead=function(u) if u=='nameplate8' then return dead end return false end
+  plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+  cast(opaque,spell); advance(3.001)
+  if case~='noTick' then tickHit('nameplate8',school); tickHit('target',school) end
+  advance(2.921)
+  if case=='secret' then dead=opaque elseif case~='alive' and case~='late' and case~='recheck' then dead=true end
+  tickHit('nameplate8',1)
+  advance(.06)
+  if case=='recheck' then dead=true end
+  advance(.16); dead=true
+  event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+  plates.target=plates.nameplate52; event('PLAYER_TARGET_CHANGED')
+  if case=='rival' then plates.party1target=plates.target end
+  if case=='pet' then plates.partypet1target=plates.nameplate51 end
+  if case=='combatEnd' then event('PLAYER_REGEN_ENABLED') end
+  advance(case=='late' and 2.94 or 2.779)
+  local before=#fontCalls
+  tickHit('nameplate51',school)
+  if case=='offset' then advance(.031) end
+  if case~='single' then
+   tickHit('target',school)
+   if case~='aliasOnly' then tickHit('nameplate52',school) end
+  end
+  if case=='double' then tickHit('nameplate51',school) end
+  if case=='third' then tickHit('nameplate53',school) end
+  if case=='hidden' then tickHit('nameplate53',opaque) end
+  if case=='recycled' then event('NAME_PLATE_UNIT_ADDED','nameplate51') end
+  advance(.3)
+  if case=='recheck' or case=='moved' then
+   advance(2.714); tickHit('nameplate52',school); tickHit('target',school)
+   tickHit(case=='moved' and 'nameplate53' or 'nameplate51',school)
+   advance(.3)
+  end
+  assert(renderedHits(before)==expected,'spread '..spell..' '..case..' got '..renderedHits(before))
+  plates.party1target,plates.partypet1target=nil,nil
+  event('NAME_PLATE_UNIT_ADDED','nameplate8')
+ end
+ for id,rule in pairs(H.periodicSpells) do if rule.family==2944 then spreadCase(id,'recheck',4) end end
+ spreadCase(19280,'moved',2)
+ for _,case in ipairs({'noTick','secret','alive','late','rival','pet','single','aliasOnly','double','offset',
+   'third','hidden','recycled','combatEnd'}) do spreadCase(19280,case,0) end
+ for _,id in ipairs({10894,172,772,1978,8050,18265,414644,703,400613,14914}) do spreadCase(id,'control',0) end
+ -- A group target can suppress the first pair. Exact repeats need both
+ -- nameplate reports. Neither timers nor target aliases can fill a gap.
+ do
+  local sameUnit,exists=UnitIsUnit,UnitExists
+  local function synchronized(id,mode,expected)
+   advance(40)
+   local dead=false
+   UnitIsDead=function(u) return u=='nameplate8' and dead end
+   plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+   cast(opaque,id)
+   for i=1,5 do advance(3); tickHit('nameplate8'); tickHit('target') end
+   local late=mode=='lateDeath'
+   if late then advance(3); tickHit('nameplate8') end
+   advance(1.5); dead=true; tickHit('nameplate8',1)
+   advance(.2); event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+   plates.target=plates.nameplate52; event('PLAYER_TARGET_CHANGED')
+   local before=#fontCalls
+   local function pair(missing)
+    tickHit('nameplate51')
+    tickHit('target')
+    if not missing then tickHit('nameplate52') end
+   end
+   if not late then plates.party1target=plates.nameplate51 end
+   if mode=='pet' then plates.partypet2target=plates.nameplate51 end
+   if mode=='ownPet' then plates.pettarget=plates.nameplate51 end
+   if mode=='otherMob' then plates.pettarget=plates.nameplate53 end
+   if mode=='hiddenTarget' then
+    plates.pettarget=plates.nameplate51
+    UnitIsUnit=function(a,b) if a=='pettarget' then return opaque end return sameUnit(a,b) end
+   elseif mode=='hiddenExists' then
+    UnitExists=function(a) if a=='pettarget' then return opaque end return exists(a) end
+   end
+   advance(2.8); pair(); advance(.3)
+   assert(renderedHits(before)==(late and 2 or 0),'premature pair '..mode)
+   if not late then
+    if mode=='both' then plates.party2target=plates.nameplate52 end
+    if mode=='swap' then plates.party1target=plates.nameplate52 end
+    if mode=='recycle' then event('NAME_PLATE_UNIT_ADDED','nameplate51') end
+    advance(2.7); pair(mode=='alias')
+    if mode=='latePet' then plates.partypet2target=plates.nameplate52 end
+    if mode=='third' then tickHit('nameplate53') end
+    advance(.3)
+   end
+   advance(mode=='late' and 1.28 or 1.2)
+   if mode~='none' then pair(mode=='half') end
+   if mode=='duplicate' then tickHit('nameplate52') end
+   advance(.3)
+   assert(renderedHits(before)==expected,'synchronized '..mode..' '..renderedHits(before))
+   plates.party1target,plates.party2target,plates.partypet2target=nil,nil,nil
+   plates.pettarget=nil
+   UnitIsUnit,UnitExists=sameUnit,exists
+   event('NAME_PLATE_UNIT_ADDED','nameplate8'); event('PLAYER_REGEN_ENABLED')
+  end
+  for id,rule in pairs(H.periodicSpells) do if rule.family==2944 then
+   synchronized(id,'clean',4)
+   synchronized(id,'lateDeath',4)
+  end end
+  synchronized(19280,'otherMob',4)
+  for _,mode in ipairs({'both','swap','pet','latePet',
+   'ownPet','hiddenTarget','hiddenExists',
+   'alias','third','recycle'}) do synchronized(19280,mode,0) end
+  for mode in pairs({half='aliasOnly',duplicate='duplicateReport',none='noReports',late='noReports'}) do
+   synchronized(19280,mode,2)
+  end
+ end
+ -- Private party targets are not evidence of ownership. Keep the first
+ -- uncertain pair off screen, and never substitute a different plate.
+ do
+  local oldExists,oldSame,healing,guid=UnitExists,UnitIsUnit,GrinHitsCharDB.healing,UnitGUID
+  local secrets=C_Secrets
+  C_Secrets={}
+  UnitGUID=function(u) return u=='player' and 'Player-1-self' or u end
+  GrinHitsCharDB.healing=false
+  for _,order in ipairs({'before','after','unknown','different','previous'}) do
+   advance(40)
+   plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+   cast(opaque,10894)
+   advance(2.95)
+   local function credit()
+    event('PARTY_KILL',order=='unknown' and opaque or 'Player-1-other',order=='different' and 'nameplate51' or 'nameplate8')
+   end
+   if order=='previous' then credit() end
+   advance(.05)
+   local before=#fontCalls
+   if order~='after' and order~='previous' then credit() end
+   tickHit('target'); tickHit('nameplate8')
+   if order=='after' then credit() end
+   advance(.3)
+   assert(renderedHits(before)==((order=='before' or order=='after') and 0 or 1),'kill evidence '..order)
+   event('PLAYER_REGEN_ENABLED')
+  end
+  local function guarded(id,mode,expected)
+   advance(40)
+   local dead=false
+   UnitIsDead=function(u) return u=='nameplate8' and dead end
+   plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+   cast(opaque,id)
+   for i=1,3 do advance(3); tickHit('nameplate8'); tickHit('target') end
+   advance(1.5); dead=true; tickHit('nameplate8',1)
+   advance(.2); event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+   plates.target=plates.nameplate52; event('PLAYER_TARGET_CHANGED')
+   local before=#fontCalls
+   local pet=mode:match('^pet')
+   local alias=pet and 'partypet1target' or 'party1target'
+   UnitExists=function(a)
+    if a==alias then
+     if mode=='compare' or mode=='denied' or mode=='nil' then return true end
+     return opaque
+    end
+    return oldExists(a)
+   end
+   if mode=='denied' then C_Secrets.CanCompareUnitTokens=function(a) return a~=alias end end
+   UnitIsUnit=function(a,b)
+    if a==alias then
+     assert(mode~='denied','forbidden comparison attempted')
+     if mode=='nil' then return nil end
+     return opaque
+    end
+    return oldSame(a,b)
+   end
+   if mode=='rival' then plates.partypet4target=plates.nameplate52 end
+   if mode=='both' then plates.party2target,plates.party3target=plates.nameplate51,plates.nameplate52 end
+   for i=1,2 do
+    advance(i==1 and 2.8 or 2.7)
+    local function echo()
+     local school=mode=='petGeneric' and 1 or mode=='petWrong' and 4 or mode=='petHidden' and opaque or 32
+     event('UNIT_COMBAT','player','HEAL','',opaque,school)
+    end
+    if pet and mode~='petNone' then echo() end
+    if i==2 and mode=='killBefore' then event('PARTY_KILL','Player-1-other','nameplate51') end
+    tickHit('nameplate51')
+    if mode=='extra' or mode=='petExtra' then tickHit('nameplate53') end
+    if mode=='duplicate' then tickHit('nameplate51') end
+    if not (i==2 and mode=='missing') then
+     tickHit(i==2 and mode=='swap' and 'nameplate53' or 'nameplate52')
+    end
+    if pet and mode~='petOne' and mode~='petNone' then echo() end
+    if mode=='petThird' then echo() end
+    if i==2 and mode=='killAfter' then event('PARTY_KILL','Player-1-other','nameplate52') end
+    if mode=='latePet' and i==2 then plates.partypet4target=plates.nameplate51 end
+    advance(.3)
+    if i==1 and expected<4 then assert(renderedHits(before)==0,'unproven '..mode) end
+   end
+   assert(renderedHits(before)==expected,'guarded '..mode..' '..renderedHits(before))
+   plates.partypet4target,plates.party2target,plates.party3target=nil,nil,nil
+   UnitExists,UnitIsUnit,C_Secrets.CanCompareUnitTokens=oldExists,oldSame,nil
+   event('NAME_PLATE_UNIT_ADDED','nameplate8'); event('PLAYER_REGEN_ENABLED')
+  end
+  for id,rule in pairs(H.periodicSpells) do if rule.family==2944 then
+   for _,mode in ipairs({'repeat','denied','nil','compare'}) do guarded(id,mode,2) end
+   guarded(id,'petHeal',4)
+   guarded(id,'petGeneric',4)
+  end end
+  for _,mode in ipairs({'rival','latePet','both',
+    'petOne','petThird','petWrong','petHidden',
+    'petNone','swap','missing','duplicate',
+    'killBefore','killAfter','extra','petExtra'}) do guarded(19280,mode,0) end
+  GrinHitsCharDB.healing,C_Secrets,UnitGUID=healing,secrets,guid
+ end
+ -- LBRS spiderlings died before tick one, then a recipient itself died.
+ -- Each transfer must independently repeat before either wound is shown.
+ local function spiders(spell,mode)
+  advance(40)
+  local dead={}
+  UnitIsDead=function(u) return dead[u] or false end
+  plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+  cast(opaque,spell); advance(1.3)
+  tickHit('nameplate8',1)
+  if mode~='unproven' then dead.nameplate8=true end
+  advance(.22); event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+  plates.target=nil; event('PLAYER_TARGET_CHANGED')
+  local before=#fontCalls
+  local function two(a,b)
+   tickHit(a,32); tickHit(b,32)
+   advance(.2)
+  end
+  advance(2.78); two('nameplate51','nameplate52')
+  assert(renderedHits(before)==0,'unconfirmed first generation')
+  if mode=='recycle' then event('NAME_PLATE_UNIT_ADDED','nameplate51') end
+  if mode=='other' then plates.party1target=plates.nameplate52 end
+  advance(2.8); two('nameplate51',mode=='shift' and 'nameplate53' or 'nameplate52')
+  local proven=mode=='chain' or mode=='end' or mode=='sibling'
+  assert(renderedHits(before)==(proven and 2 or 0),'early transmission '..mode)
+  plates.party1target=nil
+  advance(.9); tickHit('nameplate51',1)
+  if mode~='sibling' then dead.nameplate51=true end
+  advance(.21); event('NAME_PLATE_UNIT_REMOVED','nameplate51')
+  if mode=='end' then event('PLAYER_REGEN_ENABLED') end
+  event('NAME_PLATE_UNIT_ADDED','nameplate8'); dead.nameplate8=false
+  advance(2.79); two('nameplate53','nameplate8')
+  assert(renderedHits(before)==(proven and 2 or 0),'premature chain '..mode)
+  advance(2.8); two('nameplate8','nameplate53')
+  assert(renderedHits(before)==(mode=='chain' and 4 or proven and 2 or 0),'chain '..mode)
+  event('NAME_PLATE_UNIT_ADDED','nameplate51')
+  event('PLAYER_REGEN_ENABLED')
+ end
+ for id,rule in pairs(H.periodicSpells) do if rule.family==2944 then spiders(id,'chain') end end
+ for _,mode in ipairs({'unproven','recycle','other','shift','end','sibling'}) do spiders(19280,mode) end
+ -- Two different branches can follow a witnessed death. After just
+ -- one pair, the old clock must continue AND the new pair must repeat.
+ local function continuity(spell,early,case)
+  advance(40)
+  local dead={}
+  UnitIsDead=function(u) return dead[u] or false end
+  local oldType=UnitCreatureType
+  UnitCreatureType=function() if case=='critter' then return 'Bestiole',8 end end
+  plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+  cast(opaque,spell); advance(1.3)
+  dead.nameplate8=true; tickHit('nameplate8',1)
+  advance(.2); event('NAME_PLATE_UNIT_REMOVED','nameplate8')
+  plates.target=nil; event('PLAYER_TARGET_CHANGED')
+  local before=#fontCalls
+  advance(2.8); tickHit('nameplate51'); tickHit('nameplate52')
+  if not early then advance(3); tickHit('nameplate51'); tickHit('nameplate52') end
+  advance(.8)
+  if case~='vanish' then dead.nameplate51=true end
+  tickHit('nameplate51',1); advance(.2)
+  event('NAME_PLATE_UNIT_REMOVED','nameplate51')
+  event('NAME_PLATE_UNIT_ADDED','nameplate8'); dead.nameplate8=false
+  if case=='recycled' then event('NAME_PLATE_UNIT_ADDED','nameplate52') end
+  if case=='pet' then plates.partypet1target=plates.nameplate52 end
+  advance(2)
+  if case~='missing' then tickHit('nameplate52') end
+  if case=='double' then tickHit('nameplate52') end
+  advance(.25)
+  local paired=(early or case=='critter') and 0 or 2
+  assert(renderedHits(before)==paired+((not early and case=='ok') and 1 or 0),'survivor '..case)
+  if early then
+   advance(.55); tickHit('nameplate53'); tickHit('nameplate8')
+   advance(.21); assert(renderedHits(before)==0,'premature child')
+   advance(2.79); tickHit('nameplate53'); tickHit('nameplate8')
+   advance(.21); assert(renderedHits(before)==(case=='ok' and 2 or 0),'early child '..case)
+  end
+  UnitCreatureType=oldType; plates.partypet1target=nil
+  event('NAME_PLATE_UNIT_ADDED','nameplate51'); event('PLAYER_REGEN_ENABLED')
+ end
+ for _,early in ipairs({true,false}) do
+  for id,rule in pairs(H.periodicSpells) do if rule.family==2944 then continuity(id,early,'ok') end end
+  for _,case in ipairs({'pet','critter','vanish','missing','double','recycled'}) do
+   continuity(19280,early,case)
+  end
+ end
+ -- A second wound arrives 4 ms before a scheduled death read. The
+ -- unambiguous case has another Shadow tick 200 ms after the pair.
+ local function stagger(mode)
+  advance(50)
+  local dead=false
+  UnitIsDead=function(u) return u=='nameplate8' and dead end
+  plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+  cast(opaque,19280)
+  advance(3); tickHit('nameplate8'); tickHit('target')
+  local delta=mode=='near' and .05 or .20
+  advance(.08+delta)
+  plates.target=plates.nameplate51; event('PLAYER_TARGET_CHANGED')
+  cast(opaque,10894)
+  advance(3-delta-.096); tickHit('nameplate8',1)
+  advance(.096); tickHit('nameplate8',1)
+  advance(.03); dead=mode~='alive'
+  if mode=='gone' then event('NAME_PLATE_UNIT_REMOVED','nameplate8') end
+  advance(delta-.03); tickHit('nameplate51'); tickHit('target')
+  advance(3-delta)
+  local before=#fontCalls
+  tickHit('nameplate51'); tickHit('target'); tickHit('nameplate52')
+  advance(delta); tickHit('nameplate51'); tickHit('target'); advance(.3)
+  local count=renderedHits(before)
+  assert(count==(mode=='clear' and 3 or mode=='near' and 0 or 1),'stagger '..mode..' got '..count)
+  event('NAME_PLATE_UNIT_ADDED','nameplate8'); event('PLAYER_REGEN_ENABLED')
+ end
+ for _,case in ipairs({'clear','near','gone','alive'}) do stagger(case) end
+ -- No corresponding player cast for a triggered DoT. Discover its rank
+ -- from a readable update then prove caster and timing again at impact.
+ do
+  local oldSecrets,oldAuras,oldAccess=C_Secrets,C_UnitAuras,canaccesstable
+  local unit='nameplate54'
+  plates[unit]={namePlateUnitToken=unit,IsShown=function() return true end,IsForbidden=function() return false end}
+  event('NAME_PLATE_UNIT_ADDED',unit)
+  local watcher=frames[#frames]
+  local function report(action,...)
+   watcher.scripts.OnEvent(watcher,action,unit,...)
+  end
+  local function check(id,mode,unknown)
+   advance(130)
+   local rule=H.periodicSpells[id] or unknown
+   local reads,before=0,#fontCalls
+   local aura={spellId=id,sourceUnit='player',isHarmful=true,timeMod=1,duration=rule.duration,expirationTime=now+rule.duration}
+   local update={addedAuras={aura}}
+   canaccesstable=function(t) return mode~='locked' or t~=aura end
+   local restricted=mode=='hidden'
+   C_Secrets={ShouldAurasBeSecret=function() return restricted end,ShouldSpellAuraBeSecret=function() return mode=='private' end}
+   C_UnitAuras={GetUnitAuraBySpellID=function(token,spell)
+    assert(token==unit and spell==id and not restricted)
+    reads=reads+1; return aura
+   end}
+   if mode=='other' then aura.sourceUnit='party2'
+   elseif mode=='beneficial' then aura.isHarmful=false
+   elseif mode=='secretOwner' then aura.sourceUnit=opaque end
+   report('UNIT_AURA',mode=='secret' and opaque or update)
+   aura.sourceUnit='player'; restricted=mode=='laterHidden'
+   if mode=='replaced' then aura.sourceUnit='party2' end
+   if mode=='differentRank' then aura.spellId=id+1 end
+   advance(rule.period)
+   report('UNIT_COMBAT','WOUND','',opaque,rule.school)
+   if mode=='doubled' then report('UNIT_COMBAT','WOUND','',opaque,rule.school) end
+   advance(.35)
+   assert(renderedHits(before)==(mode=='clean' and 1 or 0),'added aura '..id..' '..mode)
+   if mode~='replaced' and mode~='clean' and mode~='doubled' and mode~='differentRank' then
+    assert(reads==0,'unexpected lookup '..mode)
+   end
+  end
+  local tested=0
+  for id,rule in pairs(H.periodicSpells) do
+   if not rule.channel and not H.groundDamageSpells[id] then
+    for _,mode in ipairs({'locked','secret','hidden','private','other','beneficial','secretOwner',
+                          'laterHidden','replaced','differentRank','doubled','clean'}) do check(id,mode) end
+    tested=tested+1
+   end
+  end
+  assert(tested>250)
+  print('PASS: added-aura ownership and conflict cases for '..tested..' periodic ranks')
+  local description=C_Spell.GetSpellDescription
+  local reads=0
+  C_Spell.GetSpellDescription=function(id)
+   reads=reads+1
+   if id==800071 then return 'Deals 20 Holy damage every 2 sec.' end
+   if id==800072 then return 'Deals Holy damage.' end
+   return opaque
+  end
+  local sample={school=2,period=2,duration=8}
+  for _,mode in ipairs({'other','secret','hidden','private','beneficial','locked'}) do check(800071,mode,sample) end
+  assert(reads==0,'consulted a description without a public player debuff')
+  check(800071,'clean',sample); check(800071,'replaced',sample)
+  check(800072,'noPeriod',sample); check(800073,'noDescription',sample)
+  assert(reads==3,'unknown aura timing should reuse the cached description')
+  C_Spell.GetSpellDescription=description
+  event('NAME_PLATE_UNIT_REMOVED',unit); plates[unit]=nil
+  C_Secrets,C_UnitAuras,canaccesstable=oldSecrets,oldAuras,oldAccess
+ end
+ plates.target=plates.nameplate8; event('PLAYER_TARGET_CHANGED')
+ for _,unit in ipairs({'nameplate51','nameplate52','nameplate53'}) do
+  event('NAME_PLATE_UNIT_REMOVED',unit); plates[unit]=nil
+ end
+ UnitIsDead,GetNumGroupMembers,C_Spell.IsSpellHarmful=oldDead,oldCount,oldHarmful
+ UnitIsTapDenied,UnitPlayerControlled=oldTap,oldControl
+ grouped=false; event('GROUP_ROSTER_UPDATE'); H.SetDisplayOption('useParty',oldParty)
+ print('PASS: confirmed spread pairs, rank family, contested and unrelated effects')
 end
 -- UBRS has a dungeon map and a raid roster. Only the Raid visibility
 -- option controls it. Shared casts must keep all the normal ambiguity checks.
@@ -2710,6 +3351,25 @@ do
   H.directSpellSchools[second]=nil
   resetPlate()
   assert(#direct>0)
+  for _,spell in ipairs(direct) do
+   local school=H.directSpellSchools[spell]
+   if school==1 or school==2 or school==4 or school==8 or school==16 or school==32 or school==64 then
+    for _,mode in ipairs({'clean','late','near','one','extra'}) do
+     resetPlate()
+     local count=#fontCalls
+     send(spell)
+     if mode=='late' then advance(.015) end
+     tickHit('target',school); tickHit('nameplate8',school)
+     advance(mode=='near' and .012 or .038)
+     tickHit('nameplate8',school)
+     if mode~='one' then tickHit('target',school) end
+     if mode=='extra' then advance(.01); tickHit('target',school) end
+     advance(.2)
+     assert(renderedHits(count)==(mode=='clean' and 1 or 0),'direct plus proc '..spell..' '..mode)
+    end
+   end
+  end
+  resetPlate()
   print('PASS: '..#direct..' settled direct spell ranks, early and competing impacts')
   -- A contested first tick stays hidden. Two later staggered, fully
   -- corroborated DoT reports can restart the schedules across schools.
@@ -2742,6 +3402,87 @@ do
   end
   resetPlate()
   print('PASS: disputed tick recovery and unrelated impacts across seven schools')
+ end
+ -- Shaper's Terrace: our auto succeeds without matching SENT, then the
+ -- same-frame ranged swing. Synthetic tooltip and cast IDs, real offsets.
+ do
+  local oldID,oldSlot,oldAuto,oldTip=GetInventoryItemID,INVSLOT_RANGED,C_Spell.IsRangedAutoAttackSpell,C_TooltipInfo
+  local item,lines,serial=nil,nil,0
+  INVSLOT_RANGED=18
+  GetInventoryItemID=function(unit,slot) assert(unit=='player' and slot==18); return item end
+  C_Spell.IsRangedAutoAttackSpell=function(id) return id==890123 end
+  C_TooltipInfo={GetInventoryItem=function(unit,slot)
+   assert(unit=='player' and slot==18)
+   if lines==false then error('unavailable') end
+   return {lines=lines}
+  end}
+  local function trial(spell,label,school,mode,expected)
+   advance(2)
+   serial=serial+1
+   item=mode=='hidden item' and opaque or 800000+serial
+   lines={{leftText='Ranged'},{leftText='72 - 116 '..label..' Damage'},{leftText='Equip: extra Shadow damage'}}
+   if mode=='unknown' then lines[2].leftText='72 - 116 Damage'
+   elseif mode=='mixed' then lines[3].leftText='+1 - 9 Fire Damage'
+   elseif mode=='hidden' then lines[2].leftText=opaque
+   elseif mode=='hidden extra' then lines[3].leftText=opaque
+   elseif mode=='hidden line' then lines[3]=opaque
+   elseif mode=='missing' then lines=false end
+   local count=#fontCalls
+   local function wound(mask,amount,kind)
+    local a,b='nameplate8','target'
+    if mode=='reversed' then a,b=b,a end
+    event('UNIT_COMBAT',a,'WOUND','',amount,mask)
+    if kind~='one' then event('UNIT_COMBAT',b,'WOUND','',amount,kind=='wrong' and 2 or mask) end
+   end
+   if mode=='earlier' then wound(1,93); advance(.08) end
+   if mode=='swing first' then ranged() end
+   if mode=='sent' then event('UNIT_SPELLCAST_SENT','player','Wolf','auto'..serial,spell) end
+   if mode~='no success' then
+    event('UNIT_SPELLCAST_SUCCEEDED','player',mode=='hidden ID' and opaque or 'auto'..serial,spell)
+   end
+   if mode=='stale' then advance(.02) end
+   if mode~='swing first' then ranged() end
+   if mode=='flight' or mode=='late rival' or mode=='too late' or mode=='lone late' then
+    advance(.67)
+    if mode=='late rival' then wound(school,93) end
+    advance(.066)
+    if mode~='lone late' then wound(8,91) end
+    advance(mode=='too late' and .25 or .153)
+    wound(school,134)
+   elseif mode=='second' then
+    advance(.104); wound(1,91)
+    advance(.150); wound(school,104)
+    advance(.240); wound(1,92)
+    advance(.150); wound(1,93)
+   else
+    advance(.138); wound(mode=='unknown school' and opaque or 8,91,mode=='one rival' and 'one')
+    if mode~='same frame' then advance(mode=='late' and .560 or .432) end
+    if mode~='no weapon hit' then wound(school,134,mode) end
+    if mode=='rival' then advance(.01); wound(school,92) end
+   end
+   if mode=='swap' then item=123 end
+   if mode=='same item swap' then event('PLAYER_EQUIPMENT_CHANGED',18,true) end
+   if mode=='changed' then event('PLAYER_TARGET_CHANGED') end
+   advance(1)
+   local shown={}
+   for i=count+1,#fontCalls do
+    local v=fontCalls[i]
+    if v==134 or v==104 or v==91 or v==92 or v==93 then shown[#shown+1]=v end
+   end
+   assert(table.concat(shown,',')==expected,'party auto '..spell..' '..mode..' saw '..table.concat(shown,','))
+  end
+  for _,spec in ipairs({{5019,'Shadow',32},{75,'Physical',1},{890123,'Arcane',64}}) do
+   for _,mode in ipairs({'normal','reversed','swing first','sent','flight'}) do trial(spec[1],spec[2],spec[3],mode,'134') end
+   for _,mode in ipairs({'late rival','too late','lone late'}) do trial(spec[1],spec[2],spec[3],mode,'') end
+   for _,mode in ipairs({'one','wrong','one rival','unknown school','same frame','late','rival','swap','changed',
+       'unknown','mixed','hidden','hidden item','missing','hidden ID','no success','stale','no weapon hit',
+       'earlier','hidden extra','hidden line','same item swap'}) do
+    trial(spec[1],spec[2],spec[3],mode,'')
+   end
+  end
+  trial(5019,'Shadow',32,'second','104')
+  GetInventoryItemID,INVSLOT_RANGED,C_Spell.IsRangedAutoAttackSpell,C_TooltipInfo=oldID,oldSlot,oldAuto,oldTip
+  print('PASS: party auto shots, equipped schools, paired impacts and hostile controls')
  end
  -- The same party matcher is exercised through real spell IDs for all nine
  -- classes. Every example includes a wrong-school event and alias reports.

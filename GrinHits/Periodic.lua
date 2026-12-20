@@ -129,7 +129,7 @@ local function ownedAura(unit,spell,now)
     end
     if aura==nil then
         if H.SupportEvent then H.SupportEvent('auraAbsent',spell) end -- beta-only
-        return nil,nil,true
+        return nil,nil,true,'absent'
     end
     if type(aura)~='table' or H.Plain(canaccesstable(aura))~=true then
         if H.SupportEvent then H.SupportEvent('auraRestricted',spell) end -- beta-only
@@ -153,17 +153,27 @@ Tracker.__index=Tracker
 function H.NewPeriodicTracker(token,position,render)
     return setmetatable({plates={},recent={},token=token,position=position,render=render},Tracker)
 end
+function Tracker:CancelSpread()
+    self.shortPair=nil
+    self.spreads=nil
+    self.spreadEpoch=(self.spreadEpoch or 0)+1
+end
 function Tracker:Clear()
+    self:CancelSpread()
+    self.rejected=nil
     self.plates,self.recent,self.channel,self.channelCast={},{},nil,nil
     self.cadence=nil
 end
 -- Native text may have already displayed an impact that's waiting for the
 -- ambiguity window to close. Keep its index consumed and drop its pending hit.
 function Tracker:Pause()
+    self:CancelSpread()
+    self.rejected=nil
     self.channelCast=nil
     for _,list in pairs(self.plates) do
         for _,dot in pairs(list) do
             dot.hit,dot.pair,dot.pendingLast=nil,nil,nil
+            dot.clockFrame,dot.clockPair,dot.clockProof,dot.tailReady=nil,nil,nil,nil
             dot.contested,dot.nearby=nil,nil
             dot.launch,dot.sample,dot.travel=nil,nil,nil
         end
@@ -188,8 +198,42 @@ function Tracker:Remember(spell)
         self.recent[spell]=GetTime()+rule.duration+tolerance+(H.painRanks[spell] and 6 or 0)
     end
 end
+-- A cleave, proc or transfer may apply a different spell than the cast.
+-- A public player-owned addition is a lookup hint only. CheckAuras still
+-- requires that exact rank, caster and a readable clock at the wound.
+function Tracker:AddedAuras(update,unit)
+    if not issecretvalue or not canaccesstable or not C_Secrets or not C_Secrets.ShouldAurasBeSecret
+        or not C_Secrets.ShouldSpellAuraBeSecret or H.Plain(C_Secrets.ShouldAurasBeSecret())~=false
+        or type(H.Plain(update))~='table' or H.Plain(canaccesstable(update))~=true then return end
+    local added=H.Plain(update.addedAuras)
+    if type(added)~='table' or H.Plain(canaccesstable(added))~=true then return end
+    for i=1,math.min(#added,32) do
+        local aura=H.Plain(added[i])
+        if type(aura)=='table' and H.Plain(canaccesstable(aura))==true then
+            local id=H.Plain(aura.spellId)
+            if type(id)=='number' and not (H.groundDamageSpells and H.groundDamageSpells[id])
+                and H.Plain(C_Secrets.ShouldSpellAuraBeSecret(id))==false
+                and H.Plain(aura.isHarmful)==true and H.Plain(aura.sourceUnit)=='player'
+                and H.Plain(UnitCanAttack('player',unit))==true then
+                local rule=H.periodicSpells[id]
+                if rule then
+                    if not rule.channel then self:Remember(id) end
+                else
+                    -- Unknown ranks need a timed public aura before even
+                    -- consulting the cached, explicit spell description.
+                    local expires=H.Plain(aura.expirationTime)
+                    local now=GetTime()
+                    if type(expires)=='number' and expires>now and expires<=now+120
+                        and H.Plain(aura.timeMod)==1 and timing(id) then
+                        self.recent[id]=math.max(self.recent[id] or 0,expires+tolerance)
+                    end
+                end
+            end
+        end
+    end
+end
 function Tracker:HasCandidates(plate)
-    return self.plates[plate]~=nil or next(self.recent)~=nil
+    return self.plates[plate]~=nil or next(self.recent)~=nil or self.spreads~=nil
 end
 local function family(spell,rule)
     return H.painRanks[spell] and 589 or rule.family or spell
@@ -208,6 +252,7 @@ function Tracker:Attach(plate,spell,rule,start,expires,period,owned)
             if dot.launch then remaining=math.max(remaining,dot.launch.deadline+.1-GetTime()) end
             if remaining>.005 then C_Timer.After(remaining,expire)
             else
+                if self.shortPair and self.shortPair.dot==dot then self.shortPair=nil end
                 list[key]=nil
                 if not next(list) then self.plates[plate]=nil end
             end
@@ -266,6 +311,14 @@ function Tracker:Bind(plate,spell,castID,estimated,barID)
         local duration=H.painRanks[spell] and H.PainTicks()*3 or rule.duration
         local dot=self:Attach(plate,spell,rule,now,now+duration,rule.period,false)
         dot.bound,dot.estimated=not estimated,estimated
+        -- A public resist/immune can reach UNIT_COMBAT before the matching
+        -- SUCCEEDED. It cannot establish an ongoing debuff on this target.
+        local prior=self.rejected
+        if prior and estimated and not rule.direct and H.UsePartyMatching()
+            and prior.plate==plate and prior.token==dot.token and prior.school==rule.school
+            and now-prior.at<=.055 then
+            dot.stop=now
+        end
         if rule.direct and H.projectileSpells and H.projectileSpells[spell] then dot.inFlight=castID end
     end
     return not rule.direct
@@ -290,14 +343,16 @@ local function playerBar(spell,barID)
         return
     end
     local _,_,_,from,to,_,_,current,_,_,observed=UnitChannelInfo('player')
+    local empty=not (issecretvalue and (issecretvalue(from) or issecretvalue(to) or issecretvalue(current)))
+        and from==nil and to==nil and current==nil
     from,to,current,observed=H.Plain(from),H.Plain(to),H.Plain(current),H.Plain(observed)
     if type(current)~='number' or type(from)~='number' or type(to)~='number' or to<=from then
         if H.SupportEvent then H.SupportEvent('barMissing',spell) end -- beta-only
-        return
+        return nil,'no readable bar',nil,empty
     end
     if current~=spell or (barID and observed and observed~=barID) then
         if H.SupportEvent then H.SupportEvent('barMismatch',spell) end -- beta-only
-        return
+        return nil,current~=spell and 'different spell' or 'different bar'
     end
     return from/1000,to/1000,observed
 end
@@ -395,16 +450,24 @@ function Tracker:Channel(event,id,spell,plate,estimated,barID)
     dot.observedOnly=event=='observe'
     dot.barID,dot.ticks=observed or barID,baseTicks
     dot.child=H.channelChildren and H.channelChildren[spell]
-    -- A new bar can start while the previous final report is settling.
-    -- Keep only that report, and only across one unambiguous handoff.
+    -- A recast can replace the old bar while its last wound is settling.
     if previous and previous.observedOnly and previous.hit and previous.barID and dot.barID
         and previous.barID~=dot.barID and previous.token and previous.token==dot.token
         and previous.targetReport and previous.plateReport and previous.hit.at<=start
-        and previous.index>1 and previous.matched==previous.index-1
-        and previous.index==(previous.shortIndex or previous.ticks) then
+        and previous.index>1 and previous.matched==previous.index-1 then
         local endpoint=previous.shortEnd or previous.expires
-        if start>=endpoint and (previous.stop or previous.expires)+endpointEpsilon>=endpoint then
+        if previous.index==(previous.shortIndex or previous.ticks)
+            and start>=endpoint and (previous.stop or previous.expires)+endpointEpsilon>=endpoint then
             dot.pendingLast=previous.hit
+        elseif H.UsePartyMatching() and previous.spell==spell and dot.observedOnly
+            and not previous.shortEnd and not previous.child and not previous.pair
+            and previous.index<previous.ticks and previous.hit.school==rule.school
+            and start-previous.hit.at<=.016001 and (previous.stop or start)>=previous.hit.at
+            and math.abs(previous.hit.at-previous.start-previous.index*previous.period)<=.016001 then
+            -- Keep the original timer and original aliases. A second
+            -- wound before settlement still vetoes this nonfinal tick.
+            dot.pendingLast=previous.hit
+            previous.hit.recast=true
         end
     end
     if H.SupportEvent then H.SupportEvent('barMs',math.floor((expires-start)*1000+.5)) end -- beta-only
@@ -412,10 +475,66 @@ function Tracker:Channel(event,id,spell,plate,estimated,barID)
     return true
 end
 
+-- A recovered channel may end early without a usable STOP. Check once,
+-- just before the last tick, while a full-length public bar would still
+-- exist. At the endpoint itself even a natural ending has no visible bar.
+local function watchChannelEnd(self,dot)
+    if not dot.observedOnly or not dot.barID or not dot.estimated or not H.UsePartyMatching()
+        or dot.stop or (dot.index~=dot.ticks-1 and not dot.clockProof) or dot.tailCheck or dot.child then return end
+    local delay=dot.expires-.12-GetTime()
+    if delay<=0 then return end
+    dot.tailCheck=true
+    C_Timer.After(delay,function()
+        local now=GetTime()
+        if not self.channel or self.channel.dot~=dot or dot.stop or now>=dot.expires-.06
+            or (dot.index~=dot.ticks-1 and not dot.clockProof) or self.token(dot.plate)~=dot.token then return end
+        local start,finish,identity,empty=playerBar(dot.spell,dot.barID)
+        if empty or finish=='different bar' or finish=='different spell'
+            or (start and identity==dot.barID and finish<=now) then
+            dot.stop=now
+            self.channel=nil
+        elseif dot.clockProof and not dot.shortEnd and start==dot.start and finish==dot.expires
+            and identity==dot.barID and (dot.matched or 0)<dot.ticks-2 then
+            dot.tailReady=true
+        end
+    end)
+end
+-- A fresh, on-time tick on this recipient gives us an independent
+-- reference for an overlapping debuff. Without it, keep the normal
+-- latency allowance, including a previously learned clock adjustment.
+local function conflictsWithCadence(self,dot,at)
+    local clock=self.cadence and self.cadence.debuff
+    if clock and clock.offset and at-clock.last<=12 then return false end
+    local list=self.plates[dot.plate]
+    if not list then return false end
+    for _,other in pairs(list) do
+        if other~=dot and other.token==dot.token and other.rule.school==dot.rule.school
+            and other.onTime and not other.stop and not other.unverified
+            and other.onTime>=dot.start and at>=other.onTime and at-other.onTime<=other.period then
+            return true
+        end
+    end
+    return false
+end
 function Tracker:Finish(dot,removed)
     if dot.hit then
         local hit=dot.hit
         dot.hit=nil
+        if hit.kind=='hit' and self.foreignKill and self.foreignKill(hit) then
+            return
+        end
+        if hit.tail then
+            if removed or not dot.tailReady or not dot.targetReport or not dot.plateReport
+                or dot.shortEnd or dot.pair or hit.paired or (dot.stop and dot.stop<dot.expires-.016001)
+                or math.abs(hit.at-dot.expires)>.016001 then return end
+        end
+        -- Keep a questionable opening report out of other cast slots
+        -- until settlement so a rival proc cannot displace a real hit.
+        if dot.index==1 and dot.estimated and not dot.owned and not dot.rule.channel
+            and H.UsePartyMatching() and hit.at<dot.start+dot.period-.10
+            and conflictsWithCadence(self,dot,hit.at) then
+            return
+        end
         if hit.partial and (not dot.shortEnd or dot.shortIndex~=dot.index
             or (dot.stop or dot.expires)+endpointEpsilon<dot.shortEnd) then return end
         -- A single school match on a disappearing group target is weak
@@ -424,6 +543,16 @@ function Tracker:Finish(dot,removed)
         hit.established=dot.owned or (dot.bound and not dot.estimated and not dot.observedOnly
             and dot.index>=3 and dot.matched==dot.index-1 and dot.previousMatched==dot.index-2)
         dot.previousMatched,dot.matched=dot.matched,dot.index
+        if not dot.rule.channel and not removed and not hit.paired and not dot.recovered
+            and dot.index>0 and hit.kind=='hit' and type(hit.at)=='number' and (H.UsePartyMatching() or dot.owned) then
+            local previous=dot.onTime
+            dot.onTime=math.abs(hit.at-dot.start-dot.index*dot.period)<=.04 and hit.at or nil
+            if dot.owned and dot.onTime and previous and dot.previousMatched==dot.index-1
+                and self.spreadAllowed and math.abs(hit.at-previous-dot.period)<=.04 then
+                self:WatchShortPair(dot,previous)
+            end
+        end
+        if dot.rule.channel and not removed then watchChannelEnd(self,dot) end
         if H.SupportEvent and dot.index>0 then H.SupportEvent(hit.partial and 'partialTick' or 'tick',dot.spell) end -- beta-only
         if dot.estimated then
             if not removed and not hit.partial and not hit.paired and not dot.observedOnly and not dot.recovered then
@@ -528,6 +657,18 @@ local function projectileImpact(self,dot,unit,now,amount,crit,school)
 end
 
 function Tracker:Remove(token,plate,finish)
+    local short=self.shortPair
+    if short and (short.dot.token==token or short.dot.plate==plate) then self.shortPair=nil end
+    if self.rejected and (self.rejected.token==token or self.rejected.plate==plate) then self.rejected=nil end
+    if self.spreads then
+        for s in pairs(self.spreads) do
+            if (s.first and (s.first.token==token or s.first.plate==plate))
+                or (s.second and (s.second.token==token or s.second.plate==plate)) then
+                self.spreads[s]=nil
+            end
+        end
+        if not next(self.spreads) then self.spreads=nil end
+    end
     if self.channelCast and (self.channelCast.plate==plate or (token and self.channelCast.token==token)) then self.channelCast=nil end
     for bound,list in pairs(self.plates) do
         for key,dot in pairs(list) do
@@ -543,6 +684,7 @@ end
 
 function Tracker:CheckAuras(unit,plate,kind,school,now)
     if kind~='hit' or not school then return end
+    local explicit
     for spell,deadline in pairs(self.recent) do
         local rule=timing(spell)
         if now>deadline then self.recent[spell]=nil
@@ -553,7 +695,11 @@ function Tracker:CheckAuras(unit,plate,kind,school,now)
             -- A named cast provides its own timing hypothesis, including on
             -- dying units. For unbound and area casts recheck the public aura.
             if not dot or dot.spell==spell then
-                local start,expires,read=ownedAura(unit,spell,now)
+                local start,expires,read,reason=ownedAura(unit,spell,now)
+                if dot and dot.owned then dot.publicAt=read and now or nil end
+                if read and self.spreads then
+                    for s in pairs(self.spreads) do if s.family==key then explicit=true end end
+                end
                 if start then
                     self.recent[spell]=math.max(deadline,expires+tolerance)
                     if not dot or math.abs(dot.start-start)>.02 then
@@ -572,7 +718,7 @@ function Tracker:CheckAuras(unit,plate,kind,school,now)
                     local dead=(dot.bound or dot.owned or (dot.estimated and dot.matched))
                         and UnitIsDeadOrGhost and H.Plain(UnitIsDeadOrGhost(unit))==true
                     local finishing=dot.owned and dot.matched and math.abs(now-dot.expires)<=estimateTolerance
-                    if not dead and not finishing then
+                    if reason~='absent' or (not dead and not finishing) then
                         list[key]=nil
                         if not next(list) then self.plates[plate]=nil end
                     end
@@ -580,17 +726,37 @@ function Tracker:CheckAuras(unit,plate,kind,school,now)
             end
         end
     end
+    return explicit
 end
 -- A recovered cast might also lack a matching STOP. Require the same
 -- public bar at each prospective tick before the natural endpoint.
-local function stillChanneling(self,dot,now)
+local function stillChanneling(self,dot,now,i,unit,school)
     if not dot.observedOnly then return true end
     local endpoint=dot.shortEnd or dot.expires
     if now>=endpoint-.04 and dot.matched and dot.matched>=(dot.shortIndex or dot.ticks)-1 then return true end
     if not self.channel or self.channel.dot~=dot then return false end
     local start,expires,observed=playerBar(dot.spell,dot.barID)
     if start and start==(dot.barStart or dot.start) and expires>=now-.04
-        and (start==dot.start or observed==dot.barID) then return true end
+        and (start==dot.start or observed==dot.barID) then
+        -- Two overlapping effects may hide both prior ticks. Keep timing
+        -- evidence only. Neither disputed report is awarded to the player.
+        if dot.estimated and dot.barID and observed==dot.barID and not dot.child
+            and not dot.shortEnd and dot.ticks>=3 and i>=dot.ticks-2 and i<dot.ticks
+            and school==dot.rule.school and (unit=='target' or unit==dot.token)
+            and math.abs(now-start-i*dot.period)<=.016001 then
+            if dot.clockFrame~=now then
+                dot.clockFrame,dot.clockUnit=now,unit
+            elseif dot.clockUnit~=unit and dot.clockUnit then
+                dot.clockUnit=nil
+                if i==dot.ticks-2 then dot.clockPair=true
+                elseif dot.clockPair and not dot.clockProof then
+                    dot.clockProof=true
+                    if (dot.matched or 0)<i-1 then watchChannelEnd(self,dot) end
+                end
+            end
+        end
+        return true
+    end
     self.channel=nil
     dot.stop,dot.hit,dot.shortEnd=now,nil,nil
     return false
@@ -604,6 +770,29 @@ local function seedBatch(batch,first,queued)
 end
 -- Wait out both windows if a confirmed channel and debuff tick together.
 -- Two impacts in a frame require two occurrences on BOTH streams.
+-- Two recurring effects, three same-school reports. Keep only the
+-- independently corroborated channel tick if the other two reports
+-- compete around a distinct debuff deadline. Do not pick between them.
+local function isolatedChannel(pair,a,i,b,j,ca,cb)
+    if pair.invalid or #pair~=3 or not a.observedOnly or not a.barID
+        or not a.estimated or not b.estimated or b.unverified or a.stop or b.stop
+        or i<2 or i>=a.ticks or a.matched~=i-1 or j<2 or b.matched~=j-1
+        or math.abs(ca-cb)<.015 then return end
+    local only
+    for _,hit in ipairs(pair) do
+        if not hit.target or not hit[a.token] then return end
+        local dc,db=math.abs(hit.at-ca),math.abs(hit.at-cb)
+        if dc<=.016001 and dc+.008<db then
+            if only then return end
+            only=hit
+        elseif dc<.025 or db>.04 or db+.008>=dc then return end
+    end
+    if not only then return end
+    for _,hit in ipairs(pair) do
+        if hit~=only and math.abs(hit.at-only.at)<.025 then return end
+    end
+    return only
+end
 local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school,partial)
     -- A fresh public channel can meet an established debuff. A confirmed
     -- channel can also meet a debuff whose previous tick was contested.
@@ -659,6 +848,14 @@ local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school,partia
             if not valid or self.plates[a.plate]~=list
                 or list[family(b.spell,b.rule)]~=b or self.token(a.plate)~=a.token then return end
             local one,two=pair[1],pair[2]
+            if pair[3] then
+                local single=not partial and not replaced and isolatedChannel(pair,a,i,b,j,ca,cb)
+                if single then
+                    a.hit=single
+                    self:Finish(a,false)
+                end
+                return
+            end
             if pair.invalid or not two or b.unverified or
                 not ((one.target and two.target) or (one[a.token] and two[a.token])) then
                 if H.SupportEvent then H.SupportEvent('ambiguous') end -- beta-only
@@ -700,7 +897,7 @@ collectBatch=function(self,dot,unit,now,amount,crit,school)
     local stream=unit=='target' and 'targets' or 'plates'
     batch[stream]=batch[stream]+1
     local n=batch.base+batch[stream]
-    if n>(batch.channel and 2 or 4) then batch.invalid=true; return end
+    if n>(batch.channel and 3 or 4) then batch.invalid=true; return end
     local hit=batch[n]
     if not hit then
         hit={at=now,kind='hit',school=school,plate=dot.plate,token=dot.token,
@@ -889,13 +1086,378 @@ local function reserveBatch(self,list,a,i,b,j,unit,now,amount,crit,school,c,k)
     C_Timer.After(math.max(0,math.max(sa.deadline,sb and sb.deadline or 0,sc and sc.high or 0)-now),resolve)
     return true
 end
+-- Only Devouring Plague's generated rank family has evidence for this
+-- particular on-death mechanic. The period and school come from the rule.
+-- A coincident death of a Pain, bleed or channel target cannot seed it.
+local spreadFamilies={[2944]={leech=true}}
+local spreadSlack=.1
+local expirySlack=.04
+-- A leeching pair can have two HEAL reports on the player in the same
+-- frame as the two WOUNDs. This is corroboration only. Neither a heal nor
+-- a timer can introduce a recipient. Do not inspect the amounts.
+function Tracker:SpreadHeal(now,school)
+    for s in pairs(self.spreads) do
+        local mechanic=spreadFamilies[s.family]
+        if mechanic and mechanic.leech and not s.public and not s.solo and math.abs(now-s.at)<=expirySlack then
+            if not s.healAt then s.healAt,s.healSchool=now,school end
+            if s.healAt~=now or s.healSchool~=school or (school~=s.school and school~=1) then
+                s.healConflict=true
+            end
+            s.heals=(s.heals or 0)+1
+        end
+    end
+end
+local function cancelPair(self,s,reason)
+    if not self.spreads or not self.spreads[s] then return end
+    if self.shortPair and self.shortPair.schedule==s then self.shortPair=nil end
+    self.spreads[s]=nil
+    if not next(self.spreads) then self.spreads=nil end
+end
+local function clearRecipient(self,s,plate,token,now)
+    local list=self.plates[plate]
+    local owned=s.public and s.public[plate]
+    if s.public and (not owned or not list or list[s.family]~=owned or owned.unverified or owned.publicAt~=now
+        or not owned.owned or owned.stop or owned.expires~=s.expires) then return false,'auraChanged' end
+    if list then
+        for key,dot in pairs(list) do
+            if key==s.family and dot~=owned then return false,'sameFamily' end
+            if dot~=owned and H.SchoolMatches(dot.rule.school,s.school) then
+                local i=math.floor((now-dot.start)/dot.period+.5)
+                local slack,offset=tickWindow(self,dot,now)
+                if dot.launch or dot.inFlight then return false,'projectile' end
+                if (dot.shortEnd and math.abs(now-dot.shortEnd)<=tolerance)
+                    or (i>0 and now<=(dot.stop or dot.expires)+tolerance
+                    and math.abs(now-dot.start-i*dot.period-offset)<=slack) then return false,'competingTick' end
+            end
+        end
+    end
+    local ok,why,targeted=self.spreadAllowed(plate,token)
+    if ok then return true end
+    if why=='unknownMember' or why=='unknownOwnPet' or why=='unknownGroupPet' then
+        -- Public copies already have two player-owned, rank-checked clocks.
+        -- Inferred copies must stay paired and prove their cadence. Keep
+        -- uncertainty sticky through settlement, even if targeting changes.
+        if not s.public then
+            if s.solo or math.abs(now-s.at)>expirySlack then return false,why end
+            if why~='unknownMember' then s.uncertainPet=true end
+            if not s.unknown or (s.unknown=='unknownMember' and s.uncertainPet) then s.unknown=why end
+        end
+        if not targeted then return true end
+        why='groupTarget'
+    end
+    -- A teammate selecting ONE mob doesn't explain two simultaneous ticks
+    -- on separate enemies. Never relax pet, projectile or area exclusions.
+    if why~='groupTarget' or s.solo or s.probe or (s.unproven and s.index==2) then return false,why end
+    if (s.targeted and s.targeted~=plate) or (s.previousTarget and s.previousTarget~=plate) then
+        return false,'bothTargeted'
+    end
+    s.targeted=plate
+    return true
+end
+local function inherited(s,hit)
+    return {plate=hit.plate,token=hit.token,spell=s.spell,rule=s.rule,start=s.last,
+        period=s.period,expires=s.expires,matched=0,parent=s}
+end
+local function checkReport(self,s,hit)
+    if not hit or not hit.report then return false,'missingReport' end
+    if self.token(hit.plate)~=hit.token then return false,'plateChanged' end
+    if self.foreignKill and self.foreignKill(hit) then return false,'foreignKill' end
+    return clearRecipient(self,s,hit.plate,hit.token,hit.at)
+end
+local function queuePair(self,s)
+    local active=self.spreads or {}
+    local count=0
+    for other in pairs(active) do
+        count=count+1
+        if (s.terminal or other.terminal) and s.school==other.school
+            and math.abs(s.at-other.at)<=spreadSlack+expirySlack then
+            if other.terminal then cancelPair(self,other,'expiryConflict') end
+            if s.terminal then return end
+        end
+    end
+    if count>=4 then return end
+    s.slack=s.terminal and expirySlack or spreadSlack
+    active[s]=true
+    self.spreads=active
+    C_Timer.After(math.max(0,s.at+s.slack-GetTime()),s.settle)
+end
+local function settlePair(self,s)
+    if not self.spreads or not self.spreads[s] then return end
+    cancelPair(self,s)
+    if GetTime()>s.at+.25 then return end
+    local a,b=s.first,s.second
+    if not checkReport(self,s,a) or (not s.solo and not checkReport(self,s,b)) then return end
+    if s.solo and s.index==2 then
+        s.continued=true
+        return
+    end
+    if s.witness then
+        if not s.witness.continued then return end
+        s.witness=nil
+    end
+    -- Keep only recipient identities and the time of an uncertain first
+    -- pair. Never render it later or use it to seed a child transfer.
+    if s.targeted and not s.terminal and math.abs(a.at-s.at)>expirySlack then
+        return
+    end
+    local wait=s.probe or (s.targeted and not s.last)
+    if s.unknown then
+        local echo=s.heals==2 and s.healAt==a.at and not s.healConflict
+        -- Unknown is never a negative target comparison. With a hidden
+        -- pet, require two independent player heal reports on this frame.
+        -- With hidden members alone, two precise full pairs also qualify.
+        -- A partial expiry cannot serve as the second full pair.
+        if not b or s.solo or math.abs(a.at-s.at)>expirySlack
+            or (s.uncertainPet and not echo) or (s.heals and not echo) then
+            return
+        end
+        if not echo and not s.public then
+            if s.terminal then
+                if not s.repeated then return end
+            elseif not s.precise then wait=true end
+        end
+    end
+    if s.terminal and wait then return end
+    if wait then
+        s.probe=nil
+    else
+        self.render(a,false)
+        if b then self.render(b,false) end
+    end
+    if s.terminal then return end
+    local nextAt=s.at+s.period
+    if nextAt>s.expires+spreadSlack then
+        -- A transferred effect can pay a fractional final tick exactly
+        -- at the original expiration. It still needs two real reports.
+        if s.solo or wait or s.expires-a.at<=spreadSlack then return end
+        -- A late death can leave room for just one full pair. In that
+        -- case require two consecutive source ticks and a precise pair.
+        if not s.last and (not s.established or math.abs(a.at-s.at)>expirySlack) then
+            return
+        end
+        nextAt,s.terminal=s.expires,true
+    end
+    s.repeated=s.precise and math.abs(a.at-s.at)<=expirySlack
+    s.precise=math.abs(a.at-s.at)<=expirySlack
+    s.heals,s.healAt,s.healSchool,s.healConflict=nil,nil,nil,nil
+    s.last,s.at,s.index,s.frame,s.busy=a.at,nextAt,s.index+1,nil,nil
+    s.first,s.second={plate=a.plate,token=a.token},b and {plate=b.plate,token=b.token}
+    s.left,s.right=nil,nil
+    if not s.terminal and (s.index>=3 or not s.chained) and not (wait and (s.targeted or s.unknown)) then
+        s.left,s.right=inherited(s,a),b and inherited(s,b)
+    end
+    s.previousTarget,s.targeted=s.targeted,nil
+    queuePair(self,s)
+end
+local function startPair(self,s)
+    s.settle=function() settlePair(self,s) end
+    queuePair(self,s)
+end
+
+-- For two shortened copies from any class, require exact public player
+-- ownership on both plates and two consecutive synchronized reports.
+-- Do not infer a death mechanic, an extra tick on a full duration aura,
+-- or a period from an unrelated class.
+function Tracker:WatchShortPair(dot,previous)
+    local rule=dot.rule
+    local remaining=dot.expires-dot.onTime
+    if dot.stop or dot.unverified or not dot.token or remaining<=spreadSlack or remaining>=dot.period-spreadSlack
+        or not rule.duration or dot.expires-dot.start>=rule.duration-spreadSlack
+        or not H.periodicSpells[dot.spell] or (H.groundDamageSpells and H.groundDamageSpells[dot.spell]) then return end
+    local cached=self.shortPair
+    if not cached or cached.dot.onTime~=dot.onTime or cached.dot.spell~=dot.spell then
+        self.shortPair={dot=dot,previous=previous}
+        return
+    end
+    local first=cached.dot
+    if cached.schedule then cancelPair(self,cached.schedule,'extraRecipient'); return end
+    if first.plate==dot.plate or first.token==dot.token or first.start~=dot.start
+        or first.expires~=dot.expires or previous~=cached.previous then return end
+    local s={spell=dot.spell,family=family(dot.spell,rule),school=rule.school,period=dot.period,
+        expires=dot.expires,at=dot.expires,last=dot.onTime,terminal=true,index=dot.index+1,
+        first={plate=first.plate,token=first.token},second={plate=dot.plate,token=dot.token},
+        public={[first.plate]=first,[dot.plate]=dot}}
+    cached.schedule=s
+    startPair(self,s)
+end
+local function observeDeath(self,dot)
+    local list=self.plates[dot.plate]
+    local parent=dot.parent
+    if self.spreadEpoch~=dot.spreadEpoch or dot.deathSeen or dot.stop or dot.unverified or not UnitIsDead
+        or (not parent and (not list or list[dot.rule.family]~=dot))
+        or (parent and (not self.spreads or not self.spreads[parent] or (list and list[parent.family])
+            or (parent.left~=dot and parent.right~=dot) or parent.frame))
+        or GetTime()-dot.lastWound>.2 or self.token(dot.plate)~=dot.token then return end
+    local dead=H.Plain(UnitIsDead(dot.token))
+    if dead~=true then
+        return
+    end
+    if not C_NamePlate or not C_NamePlate.GetNamePlateForUnit
+        or H.Plain(C_NamePlate.GetNamePlateForUnit(dot.token))~=dot.plate then
+        return
+    end
+    dot.deathSeen=true
+    if UnitCreatureType then
+        local name,id=UnitCreatureType(dot.token)
+        name,id=H.Plain(name),H.Plain(id)
+        if id==8 or name=='Critter' or (name and name==CRITTER) then return end
+    end
+    -- If a recipient dies after just one pair, use its sibling's next
+    -- wound solely to check continuity. The child still needs two complete
+    -- pairs. Without a witnessed death, losing a plate cancels both.
+    local witness=parent and parent.index==2 and parent
+    if parent then
+        if parent.solo then
+            cancelPair(self,parent,'lastRecipientDied')
+            if witness then return end
+        else
+            local sibling=parent.left==dot and parent.right or parent.left
+            parent.first={plate=sibling.plate,token=sibling.token}
+            parent.second,parent.left,parent.right,parent.solo=nil,sibling,nil,true
+        end
+    end
+    local early=not dot.matched
+    local s={source=dot.plate,token=dot.token,spell=dot.spell,family=dot.rule.family,school=dot.rule.school,
+        period=dot.period,at=dot.lastWound+dot.period,expires=dot.expires,index=1,rule=dot.rule,
+        established=dot.matched and dot.matched>=2 and dot.previousMatched==dot.matched-1,
+        probe=early or parent~=nil,chained=parent~=nil,witness=witness}
+    -- Keep separate origins only if their timing windows are distinct.
+    -- An unproven transfer must never displace an established schedule.
+    local active=self.spreads or {}
+    local count,overlap=0,nil
+    for other in pairs(active) do
+        count=count+1
+        local offset=(s.at-other.at)%s.period
+        if not other.terminal and math.min(offset,s.period-offset)<=2*spreadSlack then
+            if overlap then return end
+            overlap=other
+        end
+    end
+    if overlap then
+        if s.probe and not overlap.probe then return end
+        cancelPair(self,overlap,'overlappingOrigin')
+        if not overlap.probe or s.probe then return end
+    elseif count>=4 then return end
+    s.unproven=s.probe
+    startPair(self,s)
+end
+local function watchDeath(self,dot,now)
+    if dot.deathSeen or dot.lastWound==now then return end
+    if not UnitIsDead or not dot.token then return end
+    if dot.stop or dot.inFlight or dot.unverified or not (dot.parent or dot.bound or dot.estimated) then
+        return
+    end
+    if now+dot.period>dot.expires+spreadSlack then return end
+    if (not dot.matched and (now<=dot.start or now>=dot.start+dot.period-.04))
+        or now>dot.start+((dot.matched or 0)+1)*dot.period+warmupTolerance then
+        return
+    end
+    dot.lastWound=now
+    if dot.checking then return end
+    -- One callback per application, one delayed read per burst. A recycled
+    -- plate or a combat/context change invalidates the original schedule.
+    if not dot.recheck then
+        dot.spreadEpoch=self.spreadEpoch
+        dot.recheck=function()
+            dot.checking=nil
+            observeDeath(self,dot)
+            -- A new wound can arrive just before the pending check. Allow
+            -- one more read after that wound, while the same plate is bound.
+            if not dot.deathSeen and not dot.stop and dot.spreadEpoch==self.spreadEpoch
+                and GetTime()-dot.lastWound<.072 and self.token(dot.plate)==dot.token then
+                dot.checking=true
+                C_Timer.After(.08,dot.recheck)
+            end
+        end
+    elseif dot.spreadEpoch~=self.spreadEpoch then return end
+    observeDeath(self,dot)
+    if not dot.deathSeen then
+        dot.checking=true
+        C_Timer.After((not dot.matched or dot.parent) and .16 or .1,dot.recheck)
+    end
+end
+local function collectSpread(self,s,plate,unit,now,amount,crit)
+    local token=self.token(plate)
+    local reason
+    if not token or token==s.token or plate==s.source or (unit~='target' and unit~=token) then reason='invalidToken'
+    elseif (s.busy and s.busy[plate]) or (s.solo and s.first.plate~=plate) then reason='unexpectedRecipient'
+    elseif s.last and not s.terminal and math.abs(now-s.last-s.period)>.04 then reason='cadence'
+    elseif s.frame and s.frame~=now then reason='differentFrame'
+    else
+        local ok,why=clearRecipient(self,s,plate,token,now)
+        if not ok then reason=why or 'invalidRecipient' end
+    end
+    if reason then cancelPair(self,s,reason); return false end
+    s.frame=now
+    local hit
+    if not s.first then s.first={plate=plate,token=token} end
+    if s.first.plate==plate then hit=s.first
+    else
+        if not s.second then s.second={plate=plate,token=token} end
+        hit=s.second
+    end
+    local alias=unit=='target' and 'alias' or 'report'
+    if hit.plate~=plate or hit.token~=token or hit[alias] or (hit==s.second and token==s.first.token) then
+        cancelPair(self,s,hit[alias] and hit.plate==plate and 'duplicateReport' or 'changedPair'); return false
+    end
+    hit[alias],hit.at,hit.kind,hit.school=true,now,'hit',s.school
+    hit.amount,hit.crit=amount,crit
+    return true,hit
+end
 function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     if not kind or kind=='heal' then return false end
     local now=GetTime()
-    if enemy then self:CheckAuras(unit,plate,kind,school,now) end
+    if enemy and kind=='avoid' and H.UsePartyMatching() and type(school)=='number'
+        and (H.Plain(amount)=='Immune' or H.Plain(amount)=='Resist') then
+        local token=self.token(plate)
+        if token and (unit=='target' or unit==token) then
+            self.rejected={at=now,plate=plate,token=token,school=school}
+        end
+    end
+    local explicit=enemy and self:CheckAuras(unit,plate,kind,school,now)
     local list=self.plates[plate]
+    if list and kind=='hit' then
+        local current=self.channel and self.channel.dot
+        local last=current and current.pendingLast
+        if last and last.recast and last.plate==plate and (not school or H.SchoolMatches(last.school,school)) then
+            current.pendingLast=nil
+        end
+    end
+    if list and kind=='hit' and self.spreadAllowed then
+        for key in pairs(spreadFamilies) do
+            if list[key] then watchDeath(self,list[key],now) end
+        end
+    end
+    local s
+    if self.spreads and kind=='hit' then
+        local witness,contested
+        for pair in pairs(self.spreads) do
+            if math.abs(now-pair.at)<=pair.slack then
+                if type(school)~='number' or school<=0 or school>127 or school%1~=0 then
+                    cancelPair(self,pair,'hiddenSchool')
+                elseif pair.school==school then s=pair end
+            elseif pair.left and now<pair.at-spreadSlack then
+                local node=pair.left.plate==plate and pair.left or (pair.right and pair.right.plate==plate and pair.right)
+                if node and not (list and list[pair.family]) then
+                    if witness then contested=true end
+                    witness=node
+                end
+            end
+        end
+        if witness and not contested then watchDeath(self,witness,now) end
+    end
+    if s and self.spreads and self.spreads[s] then
+        if not enemy or (not s.public and (explicit or (list and list[s.family]))) then
+            cancelPair(self,s,not enemy and 'notEnemy' or explicit and 'readableAura' or 'sameFamily')
+        elseif not s.terminal and s.last and math.abs(now-s.last-s.period)>.04
+            and (not s.solo or s.first.plate~=plate) then
+            -- Once both recipients are known, only their synchronized
+            -- repeat is eligible. Retain the full veto for a lone survivor.
+            s=nil
+        elseif not list then return collectSpread(self,s,plate,unit,now,amount,crit) end
+    end
     if not list then return false end
-    local match,index,partial,other,second,third,thirdIndex,contested,projectile
+    local match,index,partial,other,second,third,thirdIndex,contested,projectile,tail
     for _,dot in pairs(list) do
         local elapsed=now-dot.start
         local i=math.floor(elapsed/dot.period+.5)
@@ -914,7 +1476,10 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
         if last then i=dot.shortIndex end
         local applicationAvoid=i==0 and kind=='avoid' and not dot.rule.direct and not dot.owned and not dot.observedOnly
             and ((not school and not dot.estimated) or matchingSchool)
-        if dot.launch then
+        if dot.tailReady and i==dot.ticks and not dot.shortEnd and math.abs(now-dot.expires)<=.04
+            and kind=='hit' and enemy and school==dot.rule.school and (not dot.stop or dot.stop>=dot.expires-.016001) then
+            if tail then tail.tailReady=false; dot.tailReady=false else tail=dot end
+        elseif dot.launch then
             -- A known launch replaces that channel's immediate tick model.
             -- One WOUND cannot also fill the following bar tick.
             if enemy and kind=='hit' and school==dot.rule.school and not dot.launch.settled
@@ -924,7 +1489,7 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
             end
         elseif not dot.inFlight and not dot.unverified and (inWindow or last)
             and (applicationAvoid or (i>0 and kind=='hit' and matchingSchool))
-            and stillChanneling(self,dot,now) then
+            and stillChanneling(self,dot,now,i,unit,school) then
             if not match then match,index,partial=dot,i,last
             elseif not other then other,second,partial=dot,i,partial or last
             elseif not third then third,thirdIndex,partial=dot,i,partial or last
@@ -933,6 +1498,26 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
                 dot.hit,dot.pair=nil,nil
             end
         end
+    end
+    if tail and tail.tailReady then
+        if match or projectile or (s and school==s.school) then
+            tail.tailReady=false
+        else
+            match,index=tail,tail.ticks
+        end
+    end
+    if s and self.spreads and self.spreads[s] and school==s.school then
+        if match or projectile then
+            -- A separately established periodic tick on a third unit
+            -- cannot seed or replace a spread recipient in this window.
+            if projectile or other or partial or not match.matched or match.matched~=index-1
+                or (s.first and s.first.plate==plate) or (s.second and s.second.plate==plate)
+                or math.abs(now-match.start-index*match.period)>.04 then cancelPair(self,s,'competingImpact')
+            else
+                s.busy=s.busy or {}
+                s.busy[plate]=true
+            end
+        else return collectSpread(self,s,plate,unit,now,amount,crit) end
     end
     if projectile then
         if not match then return projectileImpact(self,projectile,unit,now,amount,crit,school) end
@@ -977,7 +1562,7 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     local report=unit=='target' and 'targetReport' or 'plateReport'
     if dot.index==index then
         if dot.hit and (dot[report] or now~=dot.hit.at) then
-            if kind=='hit' and self.directAction
+            if not dot.hit.tail and kind=='hit' and self.directAction
                 and reserveBatch(self,list,dot,index,nil,nil,unit,now,amount,crit,school) then return true end
             dot.hit=nil
             if H.SupportEvent then H.SupportEvent('ambiguous') end -- beta-only
@@ -989,6 +1574,7 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     dot.index=index; dot.targetReport=false; dot.plateReport=false; dot[report]=true
     if unit~='target' then dot.token=unit end
     dot.hit={at=now,kind=kind,amount=amount,crit=crit,school=school,plate=plate,token=dot.token,position=self.position(plate),partial=partial}
+    if tail==dot then dot.hit.tail=true end
     if index==0 then dot.stop=now end
     local slack,offset=tickWindow(self,dot,now)
     local deadline=partial and dot.shortEnd+.04 or dot.start+index*dot.period+slack+(index>0 and offset or 0)
