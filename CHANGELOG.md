@@ -1,5 +1,26 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.13
+
+### Pets and minions
+
+Open `/grinsplats` and go to **General → Only my outgoing damage → Include my pets and minions**. The new option defaults to on when you use the personal damage filter. Turn it off to exclude companion damage from the filter. Saved profiles and export strings now remember your choice. Older profiles still load.
+
+- GrinSplats can show a killing blow when the game identifies your pet or guardian as the killer.
+- In solo and party dungeons, the filter can also match some Bite, Claw and Lash of Pain hits. In parties, your pet must be tanking the target with no competing attack detected.
+- Ordinary swings from unidentified summons remain excluded.
+
+### Fewer missed and misplaced hits
+
+- Improved matching for wand shots, hunter Auto Shot and projectiles that land close to another attack.
+- Improved channel tracking when the cast bar changes or ends early. Two effects from the same spell school can now keep ticking together when both schedules match.
+- Improved tracking of Devouring Plague after it spreads and of life-steal effects that land alongside another hit.
+- Added checks to reject competing hits near a killing blow or the end of a channel.
+
+**Only my outgoing damage** is still experimental. On shared targets, WoW can hide who dealt the damage. You may still miss hits or see another player's damage.
+
+For bug reports, `/grinsplats debug on` starts an optional support capture. Use `/grinsplats debug off` to stop it and `/grinsplats debug export` to copy the report before you reload or log out. This beta leaves WoW combat logging under your control.
+
 ## 0.6.19-beta.12
 
 ### Combat fixes

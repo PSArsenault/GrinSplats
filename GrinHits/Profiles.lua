@@ -5,6 +5,7 @@ local flags = {
     'enabled', 'player', 'friendly', 'healing', 'largeCrits', 'schoolColors', 'otherFights',
     'useSolo', 'useParty', 'useRaid', 'personalOnly', 'zeroAvoids', 'keepScrollingText',
     'useHealColor', 'useCritBorder', 'useHealCritBorder', 'largeHealCrits', 'damage', 'nativeFallback',
+    'includePets',
 }
 local choices = {'target', 'selfAnchor', 'style', 'healStyle', 'damageFont', 'healFont'}
 local ranges = {{'scale', .6, 2}, {'critScale', 1, 2}, {'healCritScale', 1, 2}, {'plateOffset', -150, 150}}
@@ -17,6 +18,9 @@ function H.ExportSettings()
     local db = GrinHitsCharDB
     local bits = {}
     for i, key in ipairs(flags) do bits[i] = db[key] and '1' or '0' end
+    -- GHS1-5 imply includePets=true. Keep those exports compatible with older builds.
+    local excludePets = db.includePets == false
+    if not excludePets then bits[#bits] = nil end
     local parts = {table.concat(bits)}
     for _, key in ipairs(choices) do parts[#parts + 1] = db[key] end
     for _, field in ipairs(ranges) do parts[#parts + 1] = numberText(db[field[1]]) end
@@ -40,12 +44,12 @@ function H.ExportSettings()
         visibility[#visibility+1] = db[keys.healing] and '1' or '0'
     end
     local mask = table.concat(visibility)
-    if mask ~= '111111' or db.critThickness ~= 2 or db.healCritThickness ~= 2 then
+    if excludePets or mask ~= '111111' or db.critThickness ~= 2 or db.healCritThickness ~= 2 then
         parts[#parts + 1] = db.critThickness
         parts[#parts + 1] = db.healCritThickness
-        if mask ~= '111111' then
+        if excludePets or mask ~= '111111' then
             parts[#parts+1] = mask
-            return 'GHS5:' .. table.concat(parts, ';') .. ';end'
+            return (excludePets and 'GHS6:' or 'GHS5:') .. table.concat(parts, ';') .. ';end'
         end
         return 'GHS4:' .. table.concat(parts, ';') .. ';end'
     end
@@ -80,14 +84,17 @@ end
 
 local function decode(text)
     if type(text) ~= 'string' or #text > 4096 then return end
-    local version, payload = text:match('^%s*GHS([12345]):([^%c]+);end%s*$')
+    local version, payload = text:match('^%s*GHS([123456]):([^%c]+);end%s*$')
     if not payload then return end
     local parts = {}
     for token in (payload .. ';'):gmatch('(.-);') do parts[#parts + 1] = token end
-    if #parts ~= 1 + #choices + #ranges + #groups + #colors + #legacyAnchors + (version == '5' and 3 or version == '4' and 2 or 0) then return end
+    local hasMask = version == '5' or version == '6'
+    local hasThickness = hasMask or version == '4'
+    if #parts ~= 1 + #choices + #ranges + #groups + #colors + #legacyAnchors + (hasMask and 3 or hasThickness and 2 or 0) then return end
     local bits = parts[1]
     if version == '1' then bits = bits .. '1' end
     if version == '1' or version == '2' then bits = bits .. '1' end
+    if version ~= '6' then bits = bits .. '1' end
     if #bits ~= #flags or bits:find('[^01]') then return end
     local db = {palette={}, unitOffsets={}, positions={}}
     for i, key in ipairs(flags) do db[key] = bits:sub(i, i) == '1' end
@@ -126,11 +133,11 @@ local function decode(text)
         end
     end
     for _, key in ipairs({'critThickness', 'healCritThickness'}) do
-        local value = (version == '4' or version == '5') and take() or '2'
+        local value = hasThickness and take() or '2'
         if value ~= '1.5' and not value:match('^[123]$') then return end
         db[key] = math.min(tonumber(value), 2)
     end
-    if version == '5' then
+    if hasMask then
         local mask = take()
         if #mask ~= 6 or mask:find('[^01]') then return end
         for i, group in ipairs(groups) do
