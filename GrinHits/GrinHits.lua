@@ -817,7 +817,7 @@ local shots={}
 local singleSchool={[1]=true,[2]=true,[4]=true,[8]=true,[16]=true,[32]=true,[64]=true}
 function shots.clear()
     shots.seed,shots.at,shots.id,shots.spell,shots.item=nil,nil,nil,nil,nil
-    shots.groupAt,shots.groupPlate=nil,nil
+    shots.groupAt,shots.groupPlate,shots.groupSpell=nil,nil,nil
     shots.cachedItem,shots.cachedSchool,shots.retryAt=nil,nil,nil
     if pending and pending.shot then pending.shot.invalid=true end
 end
@@ -974,6 +974,18 @@ function periodic.foreignKill(hit,strict)
     if strict and r and r.foreignAt==hit.at and r.foreignPlate==hit.plate then return true end
     return r and r.foreign and (strict or not r.conflict) and r.at==hit.at and r.plate==hit.plate
 end
+function periodic.uncertainDeath(hit)
+    return kills.unknownKillAt==hit.at and hit.token and getPlate('target')~=hit.plate
+        and UnitIsDead and H.Plain(UnitIsDead(hit.token))==true
+end
+function periodic.claimExpiry(a)
+    local r=kills.reports[a.token]
+    local hit=r and r.hit
+    if not hit or hit.used or hit.presented or r.conflict or r.credit or r.foreign or r.at~=a.at
+        or hit.at~=a.at or hit.plate~=a.plate or hit.school~=a.school or kills.unknownKillAt==a.at then return false end
+    hit.used=true
+    return true
+end
 function kills.bind(batch,report)
     if not report or report.at~=batch.at or report.credit then return end
     if getPlate(report.token)~=report.plate then return end
@@ -1058,7 +1070,9 @@ function kills.notify(attacker,victim)
     local me=publicIdentity('player')
     if not me or type(attacker)~='string' or type(victim)~='string' or victim==''
         or victim=='0000000000000000' then
-        if pending and (pending.earlyCombo or pending.directEcho) then pending.unknownKillAt=GetTime() end
+        if pending and (pending.earlyCombo or pending.directEcho or (pending.rangedAuto and pending.partySpell)) then
+            pending.unknownKillAt=GetTime()
+        end
         kills.petBlockedAt=GetTime()
         kills.unknownKillAt=kills.petBlockedAt
         return
@@ -1220,6 +1234,7 @@ function shots.armGroup(match)
     if not match or not match.partySpell or not match.rangedAuto or match.count>1 or match.ambiguous
         or match.at~=shots.groupAt or match.plate~=shots.groupPlate or not match.token
         or match.blockedUntil or match.combo or match.shot or getPlate(match.token)~=match.plate then return end
+    match.autoSpell=shots.groupSpell
     if match.count==1 and (not match.hit or match.hit.at>=match.at) then return end
     local item=shots.itemID()
     local school=shots.weaponSchool(item)
@@ -1331,34 +1346,46 @@ end
 -- This is still an estimate. A visible second attacker rules out widening
 -- the normal window, even when both units reported the expected school.
 local function sharedRecipient(token,size,checkMembers)
-    if targetsUnit('pettarget',token)~=false then return true end
+    local pet=targetsUnit('pettarget',token)
+    if pet~=false then return true end
     local hidden
     for i=1,size-1 do
         local member=targetsUnit('party'..i..'target',token)
-        if member or (member==nil and not checkMembers)
-            or targetsUnit('partypet'..i..'target',token)~=false then return true end
+        if member or (member==nil and not checkMembers) then return true end
+        pet=targetsUnit('partypet'..i..'target',token)
+        if pet~=false then return true end
         if member==nil then hidden=(hidden or 0)+2^(i-1) end
     end
     return false,hidden
 end
--- Party target comparisons can be unavailable throughout a dungeon. A
--- visible rival or even an unknown pet is still a veto. For hidden members
--- only, require a repeated, isolated proc signature. Keep no actor data.
-function kills.repeatLeech(cast)
+-- An opening leech in a solo dungeon and a repeated one with hidden
+-- party targets need the same short, uncontested interval.
+function kills.isolatedLeech(cast)
     local t=cast.woundAt
     if t-cast.appliedAt>.055001 or not H.DungeonID('useParty')
         or periodic.spreads or areaCast or groundField
-        or kills.unknownKillAt==t or kills.avoidAt==t then return false end
+        or kills.unknownKillAt==t or kills.avoidAt==t then
+        return false
+    end
     -- Another dot's scheduled tick and heal are not independent evidence.
     for _,list in pairs(periodic.plates) do
         for _,dot in pairs(list) do
             if dot.rule.school==32 and dot.period and dot.period>0 and t>dot.start
                 and t<=dot.expires+.15 then
                 local n=math.floor((t-dot.start)/dot.period+.5)
-                if n>0 and math.abs(t-dot.start-n*dot.period)<.15 then return false end
+                if n>0 and math.abs(t-dot.start-n*dot.period)<.15 then
+                    return false
+                end
             end
         end
     end
+    return true
+end
+-- With hidden party targets, require repeated independent witnesses.
+-- A visible rival or an unknown pet is still a veto.
+function kills.repeatLeech(cast)
+    if not kills.isolatedLeech(cast) then return false end
+    local t=cast.woundAt
     local prev=kills.lastLeech
     local age=prev and t-prev.at
     -- The shortest separation in the Stratholme sample was 15.2 s.
@@ -1366,11 +1393,15 @@ function kills.repeatLeech(cast)
     local count=1
     if age and age<15 then count=0
     elseif age and age<=120 and prev.school==cast.healSchool and prev.size==cast.size
-        and prev.members==cast.hiddenMembers and t-prev.since<=120 then
+        and (cast.healSchool==1 or (prev.members==cast.hiddenMembers and t-prev.since<=120)) then
+        -- Generic heals require three independent pairs, each 15-120 s
+        -- from the last. A different set of unreadable targets on a later
+        -- cast is not a roster change. Each pair still needs stable checks
+        -- at impact and settlement. Roster changes and rivals clear history.
         count=math.min(prev.count+1,3)
     end
     kills.lastLeech={at=t,school=cast.healSchool,size=cast.size,count=count,
-        members=cast.hiddenMembers,since=count>1 and prev.since or t}
+        members=cast.hiddenMembers,since=count>1 and (cast.healSchool==1 and prev.at or prev.since) or t}
     -- A generic self-heal needs an extra witness. No backfilling.
     return count>=(cast.healSchool==32 and 2 or 3)
 end
@@ -1382,7 +1413,9 @@ end
 -- combat amount, or a matching school is never ownership evidence.
 function kills.checkOpener(cast)
     if not cast.healAt or not cast.woundAt or cast.queued then return end
-    if cast.healAt~=cast.woundAt then kills.opener=nil; return end
+    if cast.healAt~=cast.woundAt then
+        kills.opener=nil; return
+    end
     cast.queued=true
     C_Timer.After(0,function()
         if kills.opener~=cast then return end
@@ -1394,19 +1427,25 @@ function kills.checkOpener(cast)
             or hit.school~=r.mask or hit.token~=cast.token or hit.at~=r.at or hit.kind~='hit'
             or hit.school~=32 or (cast.healSchool~=32 and cast.healSchool~=1)
             or getPlate('target')~=cast.plate or getPlate(cast.token)~=cast.plate
-            or plateUnit(cast.plate)~=cast.token or H.groupKey~='useParty'
-            or not visibleType('enemy','hit') or H.usingNativeOutgoing then return end
+            or plateUnit(cast.plate)~=cast.token or H.groupKey~=(cast.solo and 'useSolo' or 'useParty')
+            or not visibleType('enemy','hit') or H.usingNativeOutgoing then
+            return
+        end
         if cast.strike then
             if not cast.strike.presented or hit.school==cast.strike.school
                 or cast.woundAt-cast.appliedAt>leechWindow or pending or departing
-                or periodic:HasCandidates(cast.plate) then return end
+                or periodic:HasCandidates(cast.plate) then
+                return
+            end
         else
             local list=periodic.plates[cast.plate]
             local rule=H.periodicSpells[cast.spell]
             local dot=list and rule and list[H.painRanks[cast.spell] and 589 or rule.family or cast.spell]
             if not dot or dot.spell~=cast.spell or dot.stop or dot.token~=cast.token
                 or math.abs(dot.start-cast.appliedAt)>.05 or dot.hit or dot.index
-                or (rule.channel and (not periodic.channel or periodic.channel.dot~=dot)) then return end
+                or (rule.channel and (not periodic.channel or periodic.channel.dot~=dot)) then
+                return
+            end
         end
         local size=H.GroupSize()
         if size~=cast.size then return end
@@ -1414,6 +1453,13 @@ function kills.checkOpener(cast)
         if rival or hidden~=cast.hiddenMembers then
             kills.lastLeech=nil
             return
+        end
+        if cast.solo then
+            -- A generic self heal or an unverified opener is not enough.
+            if cast.strike or cast.healSchool~=32 or not periodic.uncontested(cast.plate,cast.token) then
+                return
+            end
+            if not kills.isolatedLeech(cast) then return end
         end
         if hidden and not kills.repeatLeech(cast) then
             return
@@ -1439,7 +1485,9 @@ end
 function kills.openerEvent(unit,plate,action,flags,amount,school)
     local cast=kills.opener
     local now=GetTime()
-    if now-cast.appliedAt>.090001 then kills.opener=nil; return end
+    if now-cast.appliedAt>.090001 then
+        kills.opener=nil; return
+    end
     if unit=='player' and action=='HEAL' then
         if cast.healAt or (school~=32 and school~=1) or H.Feedback(action,flags,amount,true)~='heal' then
             kills.opener=nil; return
@@ -1449,10 +1497,14 @@ function kills.openerEvent(unit,plate,action,flags,amount,school)
         -- Only the Shadow leech has corroborating group captures. The
         -- triggering player ability can be from any school or class.
         if action~='WOUND' or school~=32 or now-cast.appliedAt<.015
-            or (cast.woundAt and cast.woundAt~=now) then kills.opener=nil; return end
+            or (cast.woundAt and cast.woundAt~=now) then
+            kills.opener=nil; return
+        end
         if not cast.woundAt then
             local size=H.GroupSize()
-            if not size or size>5 then kills.opener=nil; return end
+            if not size or size>5 then
+                kills.opener=nil; return
+            end
             local rival,hidden=sharedRecipient(cast.token,size,true)
             if rival then
                 kills.lastLeech=nil
@@ -1467,7 +1519,7 @@ function kills.openerEvent(unit,plate,action,flags,amount,school)
 end
 -- Only called for the small set of possible recipients of a death spread.
 -- A competing action can begin between the wound and its timer settling.
-function periodic.spreadAllowed(plate,token,overlap)
+function periodic.spreadAllowed(plate,token,overlap,s)
     if not H.IsActive() or not GrinHitsCharDB.personalOnly or H.usingNativeOutgoing
         or GrinHitsCharDB.target=='off' or not visibleType('enemy','hit') then return false,'disabled' end
     if areaCast or groundField then return false,'area' end
@@ -1481,7 +1533,25 @@ function periodic.spreadAllowed(plate,token,overlap)
         -- recipient before the spread timer settles. Both need their own
         -- target and plate reports outside the earlier wound's lead time.
         local a,b=m.hit,m.extraHits and m.extraHits[1]
-        if not (overlap and overlap.plate~=plate and m.sameFrameCasts and m.expectedSchool==overlap.school
+        -- A separate solo cast can land after a clean repeated leech pair,
+        -- before the pair's timer fires. Keep both plates and both heals
+        -- mandatory on both cycles. The cast must have its own two reports.
+        local laterDirect=s and s.source and s.splitSchool==s.school and s.precise and not s.terminal and not s.chained
+            and not s.unknown and not s.targeted and not s.busy and not s.overlap and s.first and s.second
+            and s.first.report and s.second.report and s.first.at==s.second.at and s.heals==2 and s.healSchool==s.school
+            and s.healAt==s.first.at and not s.healConflict and math.abs(s.first.at-s.at)<=.025001
+            and H.groupKey=='useSolo' and H.DungeonID('useParty')
+            and kills.unknownKillAt~=s.first.at and kills.unknownKillAt~=m.at
+            and m.directEcho and m.count==1 and not m.combo and not m.ambiguous
+            and not m.periodicPair and not m.blockedUntil and not m.unknownKillAt and not m.otherKillAt
+            and m.expectedSchool==s.school and m.at-s.first.at>=.059999 and m.token==token and getPlate('target')==plate
+            and a and a.kind=='hit' and a.echo and a.at==m.at and a.school==s.school and a.plate==plate
+            and ((s.first.plate==plate and s.first.alias and not s.second.alias)
+                or (s.second.plate==plate and s.second.alias and not s.first.alias))
+            and not periodic.foreignKill(a,true) and not periodic.foreignKill(s.first,true)
+            and not periodic.foreignKill(s.second,true)
+            and periodic.uncontested(s.first.plate,s.first.token) and periodic.uncontested(s.second.plate,s.second.token)
+        if not laterDirect and not (overlap and overlap.plate~=plate and m.sameFrameCasts and m.expectedSchool==overlap.school
             and m.at-overlap.at>estimatedLead+.000001 and m.token==token and getPlate('target')==plate
             and not m.flightUntil and not m.ambiguous and not m.periodicPair and not m.blockedUntil
             and m.count==2 and a and b and a.echo and b.echo and a.kind=='hit' and b.kind=='hit'
@@ -1519,6 +1589,7 @@ local function confirmCandidate(match,removed,finish)
         if H.SupportEvent then H.SupportEvent((match.ambiguous or match.count>0) and 'ambiguous' or 'expired',match.spell) end -- beta-only
         return
     end
+    if match.soloItem and (match.weaponChanged or shots.itemID()~=match.soloItem) then return end
     if match.keepShot and not (removed and GetTime()<=match.keepShot)
         and (match~=departing or removed or GetTime()<match.expires
         or not shots.canKeep(match) or (pending and pending.plate==match.plate)) then return end
@@ -1583,6 +1654,23 @@ local function confirmCandidate(match,removed,finish)
     end
     if match.shot and match.hit and match.hit.kind=='hit' and singleSchool[match.hit.school]
         and match.hit.school~=match.shot.school then return end
+    if match.partySpell and match.rangedAuto and not match.combo and match.hit and match.hit.kind=='hit'
+        and not kills.confirmed(match.hit) then
+        local hit=match.hit
+        -- A same-school killing shot can belong to a different shooter.
+        -- With no readable credit do not award a coincident party kill.
+        if (match.unknownKillAt==hit.at or kills.unknownKillAt==hit.at)
+            and (removed or not hit.token or getPlate(hit.token)~=hit.plate or not UnitIsDead
+                or H.Plain(UnitIsDead(hit.token))~=false) then
+            return
+        end
+        -- A wand launch without a readable tooltip cannot vouch for a
+        -- nearby physical swing. Leave physical Auto Shot and any weapon
+        -- with an explicit school alone, including at point blank range.
+        if not match.shot and (match.autoSpell or match.spell)==5019 and hit.school==1 then
+            return
+        end
+    end
     -- A short flight is legitimate at close range. Exclude an untyped
     -- immediate impact only when the recipient already had a burst of
     -- competing reports, or the shot would borrow a prior contested hit.
@@ -1881,7 +1969,7 @@ local function observeLeech(match,unit,now,kind,school)
     end
     if kind~='hit' or type(school)~='number' or school<1 or school>127 or school%1~=0
         or (unit~='target' and unit~=match.token) then match.frameConflict=true; return end
-    if match.rangedLeech and not match.primaryAt then match.triggerSchool=school end
+    if match.rangedLeech and not match.soloSchool and not match.primaryAt then match.triggerSchool=school end
     local key
     if H.SchoolMatches(match.triggerSchool,school) then
         if match.primaryAt and match.primaryAt~=now then match.frameConflict=true end
@@ -1905,7 +1993,7 @@ end
 function periodic.validLeech(match)
     local hit,extra=match.hit,match.leech
     local wound=extra
-    if match.rangedLeech and hit.at==match.healAt and hit.school~=1
+    if match.rangedLeech and not match.soloSchool and hit.at==match.healAt and hit.school~=1
         and (hit.school==match.healSchool or (match.healSchool==1 and hit.school==32)) then
         wound=hit
     end
@@ -2150,6 +2238,12 @@ local function addCandidate(match,hit)
             match.delayed=true
         end
     end
+    -- Solo dungeon NPCs can strike the selected mob during a shot's
+    -- flight. A different school cannot spend the shot. The separate
+    -- life-steal check still requires the heal and both wound aliases.
+    if match.soloSchool and hit.kind=='hit' and not H.SchoolMatches(match.soloSchool,school) then
+        return
+    end
     if match.estimated or match.weaponProjectile then
         if hit.at<match.at-match.lead then
             return
@@ -2202,7 +2296,11 @@ local function addCandidate(match,hit)
     if match.count>(match.limit or 1) then
         if match.count==2 and match.directEcho and not match.combo and hit.kind=='hit'
             and hit.school==match.expectedSchool and match.hit and match.hit.kind=='hit'
-            and match.hit.school==hit.school and match.hit.echo and hit.at-match.hit.at>=.025
+            and match.hit.school==hit.school and match.hit.echo
+            -- A solo Shadow proc can follow a direct cast on the next frame.
+            -- Preserve only the wound on the cast frame, never the proc.
+            and (hit.at-match.hit.at>=.025 or (H.groupKey=='useSolo' and hit.school==32
+                and match.hit.at==match.at and hit.at-match.hit.at>=.015999))
             and match.hit.at>=match.at and match.hit.at-match.at<=.005 then
             match.later=hit
             return
@@ -2377,7 +2475,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,hand,castID
         and (solo or (previous.rangedAuto and rangedAuto)) then
         previous.expectedSchool,previous.hand,previous.longMelee=nil,nil,nil
         if solo and previous.rangedAuto and rangedAuto and previous.count==0 then
-            previous.rangedLeech,previous.triggerSchool=true,0
+            previous.rangedLeech,previous.triggerSchool=true,previous.soloSchool or 0
         else
             previous.rangedLeech,previous.triggerSchool=nil,nil
         end
@@ -2503,6 +2601,11 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,hand,castID
     local match={count=0,plate=plate,token=plateUnit(plate),position=samplePosition(plate),estimated=estimated,spell=spell,
         partySpell=partySpell,weaponProjectile=weaponProjectile,expires=now+window,at=now,source=source,
         rangedAuto=rangedAuto,castID=castID,expectedSchool=expectedSchool,lead=lead,hand=hand}
+    if solo and rangedAuto then
+        local item=shots.itemID()
+        match.soloSchool=shots.weaponSchool(item)
+        if match.soloSchool then match.soloItem=item end
+    end
     if partySpell and rangedAuto and previousHitAt and latestHit and latestHit.plate==plate
         and now-previousHitAt<=partySpellWindow and latestHit.at<now then
         match.nearbyBurst=latestHit.at-previousHitAt<=matchWindow or now-latestHit.at<=matchWindow
@@ -2514,7 +2617,7 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,hand,castID
     if solo and not estimated and not rangedAuto and (hand or castID) then
         match.triggerSchool=hand and 1 or expectedSchool
     elseif solo and source=='swing' and rangedAuto then
-        match.rangedLeech,match.triggerSchool=true,0
+        match.rangedLeech,match.triggerSchool=true,match.soloSchool or 0
     end
     if previous and previous.count==0 and not (previous.hand and expectedSchool
         and not H.SchoolMatches(expectedSchool,1)) then match.blockedUntil=previous.expires end
@@ -2525,14 +2628,21 @@ local function recordAction(plate,source,projectileWindow,rangedAuto,hand,castID
         if flight==2 then match.flightUntil=now+flightWindow end
     end
     pending,leechTail=match,nil
+    -- A shot cannot have landed in a previous frame. Same-frame reports
+    -- can still precede the launch event, especially at point-blank range.
     if not weaponProjectile and latestHit and not latestHit.used and latestHit.plate==plate and now-latestHit.at<=matchWindow then
         latestHit.used=true
+        local beforeShot=solo and rangedAuto and latestHit.at<now
         local competing=previousHitAt and now-previousHitAt<=matchWindow
         if estimated then
             competing=competing and now-previousHitAt<=lead
                 and H.SchoolMatches(expectedSchool,previousSchool) and H.SchoolMatches(expectedSchool,latestHit.school)
         end
-        if competing then
+        if beforeShot then
+            -- Without weapon evidence a second wound could be another
+            -- bystander's hit. Don't promote it in place of the first.
+            if not match.soloSchool then match.ambiguous=true end
+        elseif competing then
             match.count=2
             match.ambiguous=true
         else
@@ -2670,10 +2780,10 @@ local function personalAction(event,unitOrDuration,a,b,c)
         else shots.clear() end
     elseif auto and plate and H.UsePartyMatching() and (not cast or (bound and cast.plate==plate))
         and type(H.Plain(a))=='string' and H.Plain(a)~='' then
-        shots.groupAt,shots.groupPlate=GetTime(),plate
+        shots.groupAt,shots.groupPlate,shots.groupSpell=GetTime(),plate,succeeded
         if pending and pending.source=='swing' then shots.armGroup(pending) end
     else
-        shots.groupAt,shots.groupPlate=nil,nil
+        shots.groupAt,shots.groupPlate,shots.groupSpell=nil,nil,nil
     end
     if H.SupportEvent then H.SupportEvent(not bound and 'unbound' or cast.estimated and 'estimated' or 'bound',H.Plain(b)) end -- beta-only
     if H.usingNativeOutgoing and bound and not isAreaSpell(cast.spell) then
@@ -2714,11 +2824,13 @@ local function personalAction(event,unitOrDuration,a,b,c)
         plate=cast.plate
         local spell,id=cast.spell,cast.id
         local boundTick=not ground and periodic:Bind(plate,spell,id,cast.estimated,H.Plain(c))
-        if boundTick and H.groupKey=='useParty' and kills.enabled and not areaCast and not groundField
+        if boundTick and kills.enabled and not areaCast and not groundField
+            and (H.groupKey=='useParty' or (H.groupKey=='useSolo' and H.DungeonID('useParty')))
             and cast.token and plate==getPlate('target') and not (pending and GetTime()<=pending.expires)
             and not (departing and GetTime()<=departing.departureDeadline) then
             local rule=H.periodicSpells[spell]
             if rule and not rule.direct and not rule.auraOnly and rule.period>=.5 then
+                cast.solo=H.groupKey=='useSolo'
                 cast.appliedAt=GetTime()
                 kills.opener=cast
             end
@@ -3175,6 +3287,11 @@ events:SetScript('OnEvent',function(self,event,...)
             else periodic:Channel(event,id,spell,recipient,estimated,barID) end
         end
     elseif event=='PLAYER_EQUIPMENT_CHANGED' then
+        local slot=H.Plain((...))
+        if not slot or slot==INVSLOT_RANGED then
+            if pending and pending.soloItem then pending.weaponChanged=true end
+            if departing and departing.soloItem then departing.weaponChanged=true end
+        end
         if departing and departing.keepShot then departing=nil end
         shots.clear()
     elseif event=='PLAYER_LOGOUT' then

@@ -1,5 +1,19 @@
 # GrinSplats changelog
 
+## 0.6.19-beta.14
+
+### Personal damage in dungeons
+
+- Wand shots and hunter Auto Shot now check the timing and damage type of nearby hits more closely. A stray melee swing is less likely to take the place of your shot. The filter also holds back disputed killing blows in parties.
+- Channels such as Mind Flay now handle early pushback and changes to the cast bar more reliably, even when another spell is ticking on the same target.
+- Spreading effects such as Devouring Plague can show more ticks on secondary targets, including a partial final tick when the damage and healing line up. The filter skips uncertain chains.
+- Repeated life-steal effects can now appear alongside direct attacks in more solo and party fights. The filter looks for matching heals and rejects competing attacks.
+- Added support for the cloud effect from an item when WoW identifies you as the source of the active effect.
+
+**Only my outgoing damage** remains experimental. WoW can hide who hit a shared target. You may still miss some hits or see another player's damage. Your settings and profiles carry over.
+
+To report a problem, run `/grinsplats debug on` before the fight, then `/grinsplats debug off` and `/grinsplats debug export` before reloading or logging out. Support capture is optional. This beta leaves WoW combat logging under your control.
+
 ## 0.6.19-beta.13
 
 ### Pets and minions

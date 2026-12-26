@@ -72,9 +72,13 @@ local function cacheDescription(spell,rule,ttl)
     end
     entry.rule,entry.expires=rule,GetTime()+ttl
 end
+-- The cloud launcher (12766) is not the damaging aura. The same
+-- recipient can have multiple players' clouds. Only a public, timed
+-- aura with the exact child ID and player source can bind a tick.
+local itemTicks={[1300240]={school=8,period=2,duration=20,auraOnly=true}}
 local function timing(spell)
     if type(H.Plain(spell))~='number' then return end
-    local rule=H.periodicSpells[spell]
+    local rule=H.periodicSpells[spell] or itemTicks[spell]
     if rule or not C_Spell or not C_Spell.GetSpellDescription then return rule end
     local cached=described[spell]
     if cached and GetTime()<cached.expires then return cached.rule end
@@ -162,14 +166,14 @@ function Tracker:Clear()
     self:CancelSpread()
     self.rejected=nil
     self.plates,self.recent,self.channel,self.channelCast={},{},nil,nil
-    self.cadence=nil
+    self.cadence,self.startHint=nil,nil
 end
 -- Native text may have already displayed an impact that's waiting for the
 -- ambiguity window to close. Keep its index consumed and drop its pending hit.
 function Tracker:Pause()
     self:CancelSpread()
     self.rejected=nil
-    self.channelCast=nil
+    self.channelCast,self.startHint=nil,nil
     for _,list in pairs(self.plates) do
         for _,dot in pairs(list) do
             dot.hit,dot.pair,dot.pendingLast=nil,nil,nil
@@ -296,10 +300,23 @@ function Tracker:Bind(plate,spell,castID,estimated,barID)
     if not rule or not plate then return false end
     if rule.channel then
         castID,barID=H.Plain(castID),H.Plain(barID)
+        local hint=self.startHint
+        self.startHint=nil
         if type(castID)=='string' and (not self.channel or self.channel.id~=castID)
             and not (self.channel and self.channel.spell==spell and self.channel.barID and self.channel.barID==barID) then
             local binding={plate=plate,token=self.token(plate),spell=spell,id=castID,at=GetTime(),
                 estimated=estimated,barID=barID}
+            -- Pushback can shift the entire displayed bar before the next
+            -- frame. Keep the original clock only with a same-frame player
+            -- START and a successful targeted cast, never from START alone.
+            if hint and hint.at==binding.at and hint.spell==spell and binding.token and not rule.auraOnly
+                and (not barID or barID==hint.barID) and not self.channel and not self.channelCast then
+                local start,finish,observed=H.PlayerChannelBar(spell,hint.barID)
+                if observed==hint.barID and start and math.abs(start-binding.at)<=.040001 and finish>binding.at then
+                    hint.start,hint.finish=start,finish
+                    binding.opening=hint
+                end
+            end
             self.channelCast=binding
             -- START can precede SENT, be missing, or arrive before the bar
             -- exists. Give a successful targeted cast one frame to settle.
@@ -409,16 +426,58 @@ local function reviseChannel(self,dot,start,expires,observed)
     if H.SupportEvent then H.SupportEvent('revisedMs',math.floor((expires-dot.start)*1000+.5)) end -- beta-only
     return true
 end
+-- An early pushback can move both displayed endpoints back together.
+-- Require two public clocks and the exact event identity. A later bar
+-- reading has to confirm the new pair before it can change a schedule.
+local function readShortening(read,spell,barID)
+    local now=GetTime()
+    if not read or read.updatedAt or now<=read.at then return end
+    local start,finish,observed=playerBar(spell,barID)
+    if start and observed==barID and start<read.start-tolerance and finish>now
+        and finish<read.finish and math.abs((read.start-start)-(read.finish-finish))<=.04 then
+        read.updatedAt,read.updatedStart,read.updatedEnd=now,start,finish
+        return read
+    end
+end
 -- A channel may shorten or end early. Observe only this player's public casting
 -- bar, bind once to the validated cast recipient, and discard the interrupted tail.
 function Tracker:Channel(event,id,spell,plate,estimated,barID)
     id,spell,barID=H.Plain(id),H.Plain(spell),H.Plain(barID)
     local active,binding=self.channel,self.channelCast
+    if event~='observe' then
+        local previous=self.startHint
+        self.startHint=nil
+        if event=='UNIT_SPELLCAST_CHANNEL_START' and not active and not binding and id==nil
+            and type(spell)=='number' and barID and H.periodicSpells[spell] and H.periodicSpells[spell].channel then
+            local now=GetTime()
+            self.startHint={at=now,barID=barID,spell=(not previous or previous.at~=now) and spell}
+        end
+        if binding and binding.opening then
+            local hint=binding.opening
+            binding.opening=nil
+            if not active and event=='UNIT_SPELLCAST_CHANNEL_UPDATE'
+                and (not id or id==binding.id) and spell==binding.spell and barID==hint.barID
+                and GetTime()-binding.at<=.080001 and self.token(binding.plate)==binding.token then
+                binding.opening=readShortening(hint,spell,barID)
+            end
+        end
+    end
     -- A second START can lack a cast GUID. It is not itself a new binding
     -- or a tick. Keep the public event ID only until the next bar check.
     if active and active.dot.observedOnly then
         local dot=active.dot
         if dot.openingRestart then dot.openingRestart.invalid=true end
+        if event=='UNIT_SPELLCAST_CHANNEL_UPDATE' and dot.restartRead then
+            local read=dot.restartRead
+            -- The new ID had to show exactly the original spell and
+            -- clocks at START, before this same-ID shortening.
+            if not read.invalid and not read.updatedAt and not binding and not dot.index and not dot.stop and not dot.barStoppedAt
+                and id==nil and spell==dot.spell and barID==dot.restartID
+                and read.start==dot.start and read.finish==dot.expires and GetTime()<dot.start+dot.period
+                and dot.token and self.token(dot.plate)==dot.token then
+                read.invalid=not readShortening(read,spell,barID)
+            else read.invalid=true end
+        end
         if dot.gapChecked and (event=='UNIT_SPELLCAST_CHANNEL_START' or event=='UNIT_SPELLCAST_CHANNEL_UPDATE') then
             dot.gapChecked,dot.tailReady=nil,nil
         end
@@ -486,6 +545,13 @@ function Tracker:Channel(event,id,spell,plate,estimated,barID)
     if not plate then return end
     local start,expires,observed=playerBar(spell,barID)
     if not start then return end
+    -- A second public reading must agree exactly with the early UPDATE.
+    -- Keep the recovered channel's normal narrow wound and ownership checks.
+    local opening=event=='observe' and pending and not active and binding.opening
+    if opening and observed==opening.barID and start==opening.updatedStart and expires==opening.updatedEnd
+        and expires>GetTime() then
+        start,expires=opening.start,opening.finish
+    else opening=nil end
     if start>GetTime()+tolerance or expires<=GetTime()
         or (event=='observe' and math.abs(start-binding.at)>tolerance) then
         return nil,event=='observe'
@@ -527,6 +593,9 @@ function Tracker:Channel(event,id,spell,plate,estimated,barID)
     end
     if H.SupportEvent then H.SupportEvent('barMs',math.floor((expires-start)*1000+.5)) end -- beta-only
     self.channel,self.channelCast={id=id,spell=spell,barID=dot.barID,dot=dot},nil
+    if opening then
+        reviseChannel(self,dot,opening.updatedStart,opening.updatedEnd,observed)
+    end
     return true
 end
 
@@ -587,6 +656,33 @@ function Tracker:Finish(dot,removed)
         if hit.kind=='hit' and self.foreignKill and self.foreignKill(hit) then
             return
         end
+        -- The last slot already had competing reports near the expected
+        -- tick. A plate-only killing blow on that former target cannot
+        -- restart the estimate when its source is unknown and it arrives
+        -- early against both the cast and the last matched tick.
+        if dot.estimated and not dot.owned and not dot.rule.channel and not hit.paired
+            and dot.nearby and dot.contested==dot.index-1 and dot.matched==dot.index-2
+            and dot.onTime and hit.at<dot.start+dot.index*dot.period-.016001
+            and hit.at<dot.onTime+2*dot.period-.016001
+            and dot.plateReport and not dot.targetReport and hit.kind=='hit'
+            and H.UsePartyMatching() and self.uncertainDeath and self.uncertainDeath(hit) then
+            return
+        end
+        -- Two complete early reports can straddle the channel window.
+        -- Neither is reliable if both agree with the last measured tick.
+        if dot.observedOnly and dot.estimated and dot.barID and not dot.child and not dot.shortEnd
+            and hit.kind=='hit' and not hit.paired and not hit.partial and not hit.tail
+            and dot.targetReport and dot.plateReport and H.UsePartyMatching() then
+            if dot.earlyPlate and dot.earlyPlate==dot.earlyTarget and dot.lastChannelHit
+                and dot.matched==dot.index-1 and dot.index<dot.ticks
+                and dot.earlyPlate<hit.at and hit.at-dot.earlyPlate<=.040001
+                and hit.at<dot.start+dot.index*dot.period
+                and math.abs(hit.at-dot.lastChannelHit-dot.period)<=.025001
+                and math.abs(dot.earlyPlate-dot.lastChannelHit-dot.period)<=.025001 then
+                return
+            end
+            dot.lastChannelHit=hit.at
+        end
         -- Two earlier impacts already followed this channel's cadence.
         -- A late, unpaired second tick cannot establish it on its own.
         if dot.earlyCadence and dot.index==2 and not dot.matched and not hit.paired and not hit.partial
@@ -629,6 +725,9 @@ function Tracker:Finish(dot,removed)
         hit.established=dot.owned or (dot.bound and not dot.estimated and not dot.observedOnly
             and dot.index>=3 and dot.matched==dot.index-1 and dot.previousMatched==dot.index-2)
         dot.previousMatched,dot.matched=dot.matched,dot.index
+        if H.groupKey=='useSolo' and not dot.rule.channel then
+            dot.soloTimely=hit.kind=='hit' and not hit.paired and math.abs(hit.at-dot.start-dot.index*dot.period)<=.025001 and hit.at
+        end
         if not dot.rule.channel and not removed and not hit.paired and not dot.recovered
             and dot.index>0 and hit.kind=='hit' and type(hit.at)=='number' and (H.UsePartyMatching() or dot.owned) then
             local previous=dot.onTime
@@ -875,11 +974,19 @@ local function stillChanneling(self,dot,now,i,unit,school)
                 shifted=math.abs(to)<=.025001 and math.abs(to-from)<=.012001
             end
         end
-        local stable=(unchanged or shifted) and dot.restartID==observed and not self.channelCast
+        local shorter=read and not read.invalid and read.updatedAt and now>read.updatedAt
+            and start==read.updatedStart and expires==read.updatedEnd and not dot.stop and not dot.barStoppedAt
+            and i==1 and not dot.index and not dot.pair and math.abs(now-dot.start-dot.period)<=.016001
+            and school==dot.rule.school and (unit=='target' or unit==dot.token)
+        local stable=(unchanged or shifted or shorter) and dot.restartID==observed and not self.channelCast
             and now<expires and now<(dot.stop or dot.expires) and dot.token and self.token(dot.plate)==dot.token
         if stable then
             dot.barID,self.channel.barID,dot.reidentified=observed,observed,true
-            if shifted then dot.restartStart,dot.restartEnd=start,expires end
+            if shorter then
+                if not reviseChannel(self,dot,start,expires,observed) then return loseChannel(self,dot,now) end
+            else
+                if shifted then dot.restartStart,dot.restartEnd=start,expires end
+            end
         else
             start,expires,observed=nil,'different bar',nil
         end
@@ -1036,9 +1143,10 @@ local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school,partia
     local strict=continuation or retry or firstDebuff or (i==1 and b.matched==j-1)
         or (i>1 and a.matched==i-1 and j>=3 and b.matched==j-2)
     local solo=H.groupKey=='useSolo'
+    local separation=solo and math.abs(a.start+i*a.period-b.start-j*b.period)
     if solo and (not a.observedOnly or not a.barID or a.child or a.stop or a.unverified or b.stop or b.unverified
         or a.shortEnd or partial or b.rule.direct or b.inFlight or a.spreadContest==i or b.spreadContest==j
-        or j<2 or b.matched~=j-1 or math.abs(a.start+i*a.period-b.start-j*b.period)>.016001) then return false end
+        or j<2 or b.matched~=j-1 or separation>.025001) then return false end
     if (not a.observedOnly and not a.barID) or b.rule.channel or (not solo and not H.UsePartyMatching())
         or (j<2 and not firstDebuff) or (not strict and (i<2 or a.matched~=i-1 or b.matched~=j-1))
         or a.rule.school~=school or b.rule.school~=school
@@ -1082,12 +1190,17 @@ local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school,partia
             if not valid or self.plates[a.plate]~=list
                 or list[family(b.spell,b.rule)]~=b or self.token(a.plate)~=a.token then return end
             local one,two=pair[1],pair[2]
+            -- A solo channel and an established debuff can be 17-25 ms
+            -- apart. Require both reports within 25 ms of their own
+            -- clocks and put the earlier report on the earlier clock.
+            local separated=solo and separation>.016001
+            local soloRadius=separated and .025001 or .04
             if solo and (replaced or pair.invalid or #pair~=2 or not dualReports(pair,a.token)
                 or a.unverified or b.unverified or a.spreadContest==i or b.spreadContest==j
                 or (self.foreignKill and (self.foreignKill(one,true) or self.foreignKill(two,true)))
                 or (a.stop and a.stop+endpointEpsilon<ca) or (a.barStoppedAt and a.barStoppedAt+.016001<ca)
-                or not ((math.abs(one.at-ca)<=.04 and math.abs(two.at-cb)<=.04)
-                    or (math.abs(two.at-ca)<=.04 and math.abs(one.at-cb)<=.04))
+                or not ((math.abs(one.at-ca)<=soloRadius and math.abs(two.at-cb)<=soloRadius)
+                    or (math.abs(two.at-ca)<=soloRadius and math.abs(one.at-cb)<=soloRadius))
                 or not soloPairAllowed(self,a)) then return end
             if continuation then
                 -- Both independent clocks must be filled by complete
@@ -1122,6 +1235,7 @@ local function pairedImpact(self,list,a,i,b,j,unit,now,amount,crit,school,partia
             local close=two.at-one.at<.01
             if partial and a.shortEnd~=ca then return end
             if (partial or retry) and (a.stop or a.expires)+endpointEpsilon<ca then return end
+            if separated and cb<ca then one,two=two,one end
             if strict or close or partial or replaced or not a.observedOnly then
                 local dual=one.target and two.target and one[a.token] and two[a.token]
                 if not dual and (retry or firstDebuff or replaced or close or partial or (math.abs(one.at-ca)<=.04 and math.abs(two.at-ca)<=.04)) then return end
@@ -1165,7 +1279,7 @@ collectBatch=function(self,dot,unit,now,amount,crit,school)
     -- Keep all target payloads together even when alias order differs.
     if unit=='target' or not hit.target then hit.amount,hit.crit=amount,crit end
     hit[unit]=true
-    if not batch.channel and not batch.action and self.directAction then
+    if not batch.soloDots and not batch.channel and not batch.action and self.directAction then
         local action=self.directAction(dot,batch[1].at,now,batch)
         if action then batch.action,action.periodicPair=action,batch end
     end
@@ -1275,7 +1389,19 @@ end
 -- A new, successful strike can instead explain the apparent last tick
 -- of an interrupted channel when the debuff report was already pending.
 local function reserveBatch(self,list,a,i,b,j,unit,now,amount,crit,school,c,k)
-    if not H.UsePartyMatching() or not a.token or self.token(a.plate)~=a.token
+    local solo=H.groupKey=='useSolo'
+    -- A solo dungeon can have two separately established debuffs on
+    -- the selected enemy. Require the exact clocks, then verify both
+    -- target and plate streams at settlement. Never infer a third hit.
+    if solo then
+        if not b or c or not a.token or a.rule.channel or b.rule.channel or a.rule.direct or b.rule.direct
+            or a.stop or b.stop or a.inFlight or b.inFlight or a.recovered or b.recovered
+            or a.spreadContest==i or b.spreadContest==j or a.unverified or b.unverified
+            or (i<1 or j<1 or (i==1 and j==1)) or (i>1 and a.matched~=i-1) or (j>1 and b.matched~=j-1)
+            or math.abs(a.start+i*a.period-b.start-j*b.period)>.04
+            or (not a.pair and not soloPairAllowed(self,a)) then return false end
+    elseif not H.UsePartyMatching() then return false end
+    if not a.token or self.token(a.plate)~=a.token
         or a.rule.school~=school or (unit~='target' and unit~=a.token)
         or (b and (b.token~=a.token or b.rule.school~=school))
         or (c and (c.token~=a.token or c.rule.school~=school)) then return false end
@@ -1311,7 +1437,7 @@ local function reserveBatch(self,list,a,i,b,j,unit,now,amount,crit,school,c,k)
         if not c.observedOnly or c.index==k or c.matched~=k-1 or k<2 or i<2 or (b and j<2) then return false end
         sc=channelSlot(c,k)
     end
-    local batch={batch=true,third=c,channel=channel}
+    local batch={batch=true,third=c,channel=channel,soloDots=solo or nil}
     local queued=(a.index==i and a) or (b and b.index==j and b)
     if queued then
         local first=queued.hit
@@ -1338,6 +1464,20 @@ local function reserveBatch(self,list,a,i,b,j,unit,now,amount,crit,school,c,k)
         if c and c.pair==batch then c.pair=nil end
         if not valid then return end
         local action=self.directAction and self.directAction(a,batch[1].at,batch[#batch].at,batch)
+        if batch.soloDots then
+            if H.groupKey~='useSolo' or action~=nil or batch.invalid or #batch~=2 or not dualReports(batch,a.token)
+                or a.stop or b.stop or a.spreadContest==i or b.spreadContest==j
+                or (self.foreignKill and (self.foreignKill(batch[1],true) or self.foreignKill(batch[2],true)))
+                or not soloPairAllowed(self,a) then return end
+            local one,two=batch[1],batch[2]
+            local ca,cb=a.start+i*a.period,b.start+j*b.period
+            if cb<ca then one,two=two,one end
+            if math.abs(one.at-ca)>.04 or math.abs(two.at-cb)>.04 then return end
+            a.hit,b.hit=one,two
+            self:Finish(a,false)
+            self:Finish(b,false)
+            return
+        end
         -- Never allocate a contested channel slot to a pending strike.
         if (channel or retry) and action~=nil then return end
         local slots={sa,sb}
@@ -1432,12 +1572,18 @@ local expirySlack=.04
 local function provenSurvivor(s)
     return s.solo and s.repeated and not s.terminal and s.echoPairs and s.echoPairs>=2
 end
--- A late death notification can shift the first pair. Only observe
--- an early pair after two consecutive source ticks, with time for two
--- more full pairs before the original expiry. Never move the deadline.
-local function earlyPair(s,now)
-    return s.established and not s.chained and not s.terminal and not s.solo
-        and now<s.at-expirySlack and now>=s.at-estimateTolerance
+-- After one confirmed pair and one witnessed death, the exact sibling
+-- may corroborate a second transfer. This cannot show a survivor tick.
+local function siblingWitness(s)
+    return s.solo and s.index==2 and s.parentSchool and s.unknown=='unknownMember'
+        and not s.uncertainPet and s.precise and not s.chained and not s.terminal and H.groupKey=='useParty'
+end
+-- A late death notification can shift the first pair. Require
+-- two consecutive source ticks, or a party opener with three full
+-- heal-backed pairs. Never move the deadline or infer a new target.
+local function earlyPair(s,now,limit,allowProbe)
+    return (s.established or (allowProbe and s.unproven and H.groupKey=='useParty')) and not s.chained and not s.terminal and not s.solo
+        and (now<s.at-expirySlack or (s.shiftSchool and now<s.at)) and now>=s.at-(limit or estimateTolerance)
         and ((s.index==1 and s.at+2*s.period<=s.expires)
             or (s.earlyOffset and math.abs(now-s.at-s.earlyOffset)<=.016+endpointEpsilon))
 end
@@ -1447,9 +1593,14 @@ end
 function Tracker:SpreadHeal(now,school)
     for s in pairs(self.spreads) do
         local mechanic=spreadFamilies[s.family]
-        if mechanic and mechanic.leech and earlyPair(s,now) then
-            s.earlyHeal=true
-        elseif mechanic and mechanic.leech and not s.public and (not s.solo or provenSurvivor(s))
+        if mechanic and mechanic.leech and earlyPair(s,now,spreadSlack,true) then
+            if earlyPair(s,now) then s.earlyHeal=true end
+            if not s.earlyCount then s.earlyAt,s.earlySchool=now,school end
+            if now~=s.earlyAt or school~=s.earlySchool or (school~=s.school and school~=1) then
+                s.earlyConflict=true
+            end
+            s.earlyCount=(s.earlyCount or 0)+1
+        elseif mechanic and mechanic.leech and not s.public and (not s.solo or provenSurvivor(s) or siblingWitness(s))
             and math.abs(now-s.at)<=expirySlack then
             if not s.healAt then s.healAt,s.healSchool=now,school end
             -- A split is never a same-frame echo. Remember the second
@@ -1488,15 +1639,18 @@ local function clearRecipient(self,s,plate,token,now)
             end
         end
     end
-    local ok,why,targeted=self.spreadAllowed(plate,token,s.overlap and s.overlap.hit)
+    local ok,why,targeted=self.spreadAllowed(plate,token,s.overlap and s.overlap.hit,s)
     if ok then return true end
     if why=='unknownMember' or why=='unknownOwnPet' or why=='unknownGroupPet' then
         -- Public copies already have two player-owned, rank-checked clocks.
         -- Inferred copies must stay paired and prove their cadence. Keep
         -- uncertainty sticky through settlement, even if targeting changes.
         if not s.public then
-            if (s.solo and not provenSurvivor(s)) or (math.abs(now-s.at)>expirySlack
-                and not (why=='unknownMember' and not targeted and earlyPair(s,now))) then return false end
+            if (s.solo and not provenSurvivor(s)
+                and not (why=='unknownMember' and siblingWitness(s))) or (math.abs(now-s.at)>expirySlack
+                and not (why=='unknownMember' and not targeted and earlyPair(s,now,nil,true))
+                and not (why=='unknownGroupPet' and not targeted and not s.probe and s.source
+                    and (s.index==1 or s.earlyLeech) and earlyPair(s,now,spreadSlack))) then return false,why end
             if why~='unknownMember' then s.uncertainPet=true end
             if not s.unknown or (s.unknown=='unknownMember' and s.uncertainPet) then s.unknown=why end
         end
@@ -1520,6 +1674,7 @@ local function checkReport(self,s,hit)
     if not hit or not hit.report then return false end
     if self.token(hit.plate)~=hit.token then return false end
     if self.foreignKill and self.foreignKill(hit,s.overlap~=nil or s.recoverSchool~=nil
+        or siblingWitness(s) or (s.witness and s.witness.witnessSchool~=nil) or s.heldSchool~=nil or s.shiftSchool~=nil
         or (s.second and s.second.at~=s.first.at)) then return false end
     return clearRecipient(self,s,hit.plate,hit.token,hit.at)
 end
@@ -1552,20 +1707,34 @@ end
 -- A leech can transfer to just one nearby enemy. In a solo dungeon,
 -- use the first synchronized wound and self-heal as evidence only.
 -- Each later tick needs the same plate, its own heal and the original
--- cadence. Never seed a child, infer expiry damage or resume after a gap.
+-- cadence. Only a verified repeat can reach the original expiry. No child or gap.
 local function settleSingle(self,s,a)
     local _,kind,_,_,_,_,_,id=GetInstanceInfo()
     id=H.Plain(id)
     if H.Plain(kind)~='party' or type(id)~='number' or id<=0
         or s.busy or s.unknown or s.targeted or s.overlap or s.heals~=1
         or s.healAt~=a.at or s.healConflict or math.abs(a.at-s.at)>expirySlack
-        or (s.last and math.abs(a.at-s.last-s.period)>expirySlack)
-        or not self.uncontested or not self.uncontested(a.plate,a.token) then
+        or (s.last and not s.terminal and math.abs(a.at-s.last-s.period)>expirySlack)
+        or (s.terminal and (s.healSchool~=s.school or math.abs(a.at-s.at)>.016+endpointEpsilon))
+        or not self.uncontested or not self.uncontested(a.plate,a.token)
+        or (s.terminal and (not self.claimExpiry or not self.claimExpiry(a))) then
         return
     end
     if s.single then self.render(a,false) end
-    if s.at+s.period>s.expires then return end
-    s.single,s.last,s.at,s.index,s.frame=true,a.at,s.at+s.period,s.index+1,nil
+    if s.terminal then return end
+    s.onlyOwnSchool=(s.onlyOwnSchool~=false and s.healSchool==s.school)
+    local future=s.at+s.period
+    if future>s.expires then
+        -- Require a witness and three clean full repeats on this plate.
+        -- Schedule only the original expiry. A new wound and matching
+        -- player heal must both arrive then, with no competing action.
+        if not s.single or not s.onlyOwnSchool or s.index<4 or s.chained or s.probe or self.spreads or not s.source
+            or s.expires-a.at<.20 or s.expires-s.at>=s.period-.1 then
+            return
+        end
+        future,s.terminal=s.expires,true
+    end
+    s.single,s.last,s.at,s.index,s.frame=true,a.at,future,s.index+1,nil
     s.first={plate=a.plate,token=a.token}
     s.heals,s.healAt,s.healSchool,s.healConflict=nil,nil,nil,nil
     queuePair(self,s)
@@ -1594,11 +1763,24 @@ local function settlePair(self,s)
     cancelPair(self,s)
     if not ok then return end
     if s.solo and s.index==2 then
+        if s.unknown then
+            if not siblingWitness(s) or b or s.overlap or s.targeted or s.heals~=1
+                or s.healAt~=a.at or s.healSchool~=s.parentSchool or s.healConflict
+                or math.abs(a.at-s.at)>expirySlack then return end
+            s.witnessSchool=s.healSchool
+        end
         s.continued=true
         return
     end
     if s.witness then
         if not s.witness.continued then return end
+        if s.witness.witnessSchool then
+            local prior=s.witness.first
+            if not b or a.plate==prior.plate or b.plate==prior.plate or a.token==prior.token or b.token==prior.token then
+                return
+            end
+            s.heldSchool=s.witness.witnessSchool
+        end
         s.witness=nil
     end
     -- Keep only recipient identities and the time of an uncertain first
@@ -1609,6 +1791,23 @@ local function settlePair(self,s)
     local wait=s.probe or (s.targeted and not s.last)
     local echo=s.heals==2 and s.healAt==a.at and not s.healConflict
     local split=b and a.at~=b.at
+    if s.heldSchool then
+        -- The new pair needs its own two simultaneous wounds and two
+        -- matching heals on every cycle. Keep the original deadlines.
+        if not echo or split or not b or s.solo or s.targeted or s.uncertainPet or s.busy or extra
+            or s.healSchool~=s.heldSchool or (a.alias and b.alias) or H.groupKey~='useParty'
+            or math.abs(a.at-s.at)>expirySlack then return end
+        wait=s.index<(s.chained and 2 or 3)
+    elseif s.index==1 and s.unknown=='unknownMember' and not wait and not s.unproven
+        and b and not split and not s.terminal and not s.chained and s.source and not s.uncertainPet
+        and not s.busy and not extra and not (a.alias and b.alias) and s.heals==1 and s.healAt==a.at
+        and not s.healConflict and math.abs(a.at-s.at)<=expirySlack and s.at+2*s.period<=s.expires
+        and H.groupKey=='useParty' then
+        -- An absorbed tick can leave two reports but only one heal.
+        -- Never show that pair. Hold the next full pair as evidence too.
+        s.heldSchool=s.healSchool
+        wait=true
+    end
     if split then
         if not s.splitSchool or not cleanLeechPair(s,a,b) or s.heals~=2
             or s.healAt~=math.min(a.at,b.at) or s.splitHealAt~=math.max(a.at,b.at) then
@@ -1642,6 +1841,42 @@ local function settlePair(self,s)
             or s.heals~=1 or s.healAt~=a.at or s.healConflict then
             return
         end
+    elseif s.shiftSchool or (s.index==1 and s.unknown=='unknownMember' and earlyPair(s,a.at,nil,true)
+        and (s.earlyHeal or s.heals or s.unproven)) then
+        -- The first pair can precede the recorded death clock. Hold it
+        -- and the next pair. Both heals may follow the opening pair by
+        -- up to 33 ms. Every repeat needs both heals on its own frame.
+        local mask=s.earlySchool or s.healSchool
+        local normal=echo or (s.index==1 and s.established and s.heals==2 and not s.healConflict
+            and s.healAt>a.at and s.healAt-a.at<=.033+endpointEpsilon)
+        local paired=(not s.heals and not s.earlyConflict and s.earlyCount==2 and s.earlyAt==a.at)
+            or (not s.earlyCount and normal)
+        if not paired or not b or s.uncertainPet or s.targeted or s.busy or extra or split
+            or (a.alias and b.alias) or H.groupKey~='useParty'
+            or (s.shiftSchool and (mask~=s.shiftSchool or math.abs(a.at-s.last-s.period)>.016+endpointEpsilon
+                or math.abs(a.at-s.at-s.earlyOffset)>.016+endpointEpsilon)) then
+            return
+        end
+        s.earlyOffset,s.shiftSchool=s.earlyOffset or a.at-s.at,mask
+        s.earlyCount,s.earlyAt,s.earlySchool,s.earlyConflict=nil,nil,nil,nil
+        wait=s.index<3
+    elseif s.earlyLeech or (s.unknown=='unknownGroupPet' and earlyPair(s,a.at,spreadSlack)) then
+        -- A delayed death notification can put every full pair just
+        -- ahead of the clock. Hold two whole cycles. Require two fresh
+        -- player heals on every frame, including the original expiry.
+        local complete=s.terminal and echo and s.healSchool==s.earlyLeech
+            or (not s.terminal and earlyPair(s,a.at,spreadSlack) and not s.heals
+                and not s.earlyConflict and s.earlyCount==2 and s.earlyAt==a.at
+                and (not s.earlyLeech or s.earlySchool==s.earlyLeech)
+                and (not s.last or math.abs(a.at-s.last-s.period)<=.016+endpointEpsilon))
+        if not complete or not b or not s.source or s.probe or s.chained or s.solo
+            or s.targeted or extra or s.busy or split or (a.alias and b.alias)
+            or (s.index>1 and not s.earlyLeech) or H.groupKey~='useParty' then
+            return
+        end
+        s.earlyOffset,s.earlyLeech=s.earlyOffset or a.at-s.at,s.earlyLeech or s.earlySchool
+        s.earlyCount,s.earlyAt,s.earlySchool,s.earlyConflict=nil,nil,nil,nil
+        wait=s.index<3
     elseif not split and s.unknown and (s.earlyOffset or earlyPair(s,a.at)) then
         -- Scholomance: hold two full pairs. All three must agree on
         -- the shift and cadence within 16 ms. No mixed heal evidence,
@@ -1665,7 +1900,7 @@ local function settlePair(self,s)
         -- With hidden members alone, two precise full pairs also qualify.
         -- A partial expiry cannot serve as the second full pair.
         if not b or math.abs(a.at-s.at)>expirySlack
-            or (s.uncertainPet and not echo) or (s.heals and not echo and not delayed) then
+            or (s.uncertainPet and not echo) or (s.heals and not echo and not delayed and not s.heldSchool) then
             return
         end
         if not echo and not s.public then
@@ -1687,12 +1922,17 @@ local function settlePair(self,s)
         self.render(a,false)
         if b then self.render(b,false) end
     end
-    if s.terminal then return end
+    -- Do not roll a sibling witness into a third generation, expiry
+    -- or another speculative window over a normal direct/kill report.
+    if s.terminal or (s.heldSchool and s.chained and not wait) then return end
     local nextAt=s.at+s.period
+    if s.shiftSchool and nextAt>s.expires then return end
     if nextAt>s.expires+spreadSlack then
         -- A transferred effect can pay a fractional final tick exactly
         -- at the original expiration. It still needs two real reports.
-        if s.solo or wait or s.recoverSchool or s.expires-a.at<=spreadSlack then return end
+        if s.solo or wait or s.recoverSchool or s.expires-a.at<=spreadSlack then
+            return
+        end
         -- A late death can leave room for just one full pair. In that
         -- case require two consecutive source ticks and a precise pair.
         if not s.last and (not s.established or math.abs(a.at-s.at)>expirySlack) then
@@ -1705,13 +1945,16 @@ local function settlePair(self,s)
     if not split then s.splitOther=nil end
     if s.repeated then s.recoverSchool=nil end
     s.splitSchool=echo and not s.recoverSchool and cleanLeechPair(s,a,b) and s.healSchool or nil
+    if s.index==1 and echo and not wait and not s.overlap and b and not (a.alias and b.alias) then
+        s.parentSchool=s.healSchool
+    end
     s.splitHealAt=nil
-    s.previousEcho=echo and not wait and not s.targeted and not s.solo and not s.recoverSchool
+    s.previousEcho=not s.heldSchool and echo and not wait and not s.targeted and not s.solo and not s.recoverSchool
     s.overlap,s.heals,s.healAt,s.healSchool,s.healConflict=nil,nil,nil,nil,nil
     s.last,s.at,s.index,s.frame,s.busy=a.at,nextAt,s.index+1,nil,nil
     s.first,s.second={plate=a.plate,token=a.token},b and {plate=b.plate,token=b.token}
     s.left,s.right=nil,nil
-    if not s.terminal and not s.earlyOffset and not s.recoverSchool
+    if not s.terminal and not s.heldSchool and not s.earlyOffset and not s.recoverSchool
         and (s.index>=3 or not s.chained) and not (wait and (s.targeted or s.unknown)) then
         s.left,s.right=inherited(s,a),b and inherited(s,b)
     end
@@ -1871,6 +2114,8 @@ local function collectSpread(self,s,plate,unit,now,amount,crit)
     -- The ordinary tick keeps the target stream. Use that same stream
     -- for its companion even if the plate reports arrived in reverse.
     if not s.overlap or unit=='target' or not hit.alias then hit.amount,hit.crit=amount,crit end
+    -- Keep the normal direct/kill path open until the expiry has its own heal.
+    if s.single and s.terminal then return false end
     return true,hit
 end
 -- One independently scheduled, same-school debuff can tick on one
@@ -1976,6 +2221,14 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
             and math.abs(elapsed-i*dot.period-offset)<=math.min(slack,dot.period*.24)
             and (not dot.estimated or i<=(dot.matched or 0)+2)
         local matchingSchool=H.SchoolMatches(dot.rule.school,school)
+        -- Record only timing outside the normal window. Such a report
+        -- cannot win the slot or train a clock.
+        if dot.observedOnly and dot.estimated and dot.lastChannelHit and dot.matched==i-1
+            and i<dot.ticks and enemy and kind=='hit' and dot.rule.school==school
+            and elapsed<i*dot.period-.04 and elapsed>=i*dot.period-.065001 then
+            if unit=='target' then dot.earlyTarget=now
+            elseif unit==dot.token then dot.earlyPlate=now end
+        end
         -- Two early reports a full period apart can contradict a late
         -- first match. Limit this to three-tick bars. On longer channels
         -- losing the second tick can invalidate an entire remaining run.
@@ -2031,6 +2284,17 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
         else
             match,index=tail,tail.ticks
         end
+    end
+    -- An independent, on-time channel may hit a recipient after a
+    -- complete early pair. Leave it on its bar and out of the pair.
+    if s and s.unknown=='unknownGroupPet' and not s.targeted and not s.busy and match and not other and not projectile
+        and not partial and match.rule.channel and match.barID and not match.stop
+        and match.token==self.token(plate) and match.rule.school==school and index>0
+        and s.first and s.second and s.first.report and s.second.report
+        and (s.first.plate==plate or s.second.plate==plate)
+        and s.frame and now-s.frame>=.06 and s.earlyCount==2 and s.earlyAt==s.frame
+        and not s.earlyConflict and math.abs(now-match.start-index*match.period)<=.025001 then
+        s=nil
     end
     if s and self.spreads and self.spreads[s] and school==s.school then
         if match or projectile then
@@ -2108,6 +2372,17 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     end
     local report=unit=='target' and 'targetReport' or 'plateReport'
     if dot.index==index then
+        -- Allied mobs can hit a former target while we channel elsewhere.
+        -- Replace a held early wound only with a single timely plate report
+        -- on both the original clock and the previous tick's cadence.
+        local due=dot.hit and dot.hit.earlyDue
+        if due and dot.soloTimely and H.groupKey=='useSolo' and now>dot.hit.at and not dot.targetReport
+            and unit==dot.token and kind=='hit' and school==dot.rule.school
+            and math.abs(now-due)<=.025001 and math.abs(now-dot.soloTimely-dot.period)<=.025001
+            and not dot.stop and not dot.pair and dot.spreadContest~=index then
+            dot.hit.at,dot.hit.amount,dot.hit.crit,dot.hit.earlyDue=now,amount,crit,nil
+            return true
+        end
         if dot.hit and (dot[report] or now~=dot.hit.at) then
             if not dot.hit.tail and kind=='hit' and self.directAction
                 and reserveBatch(self,list,dot,index,nil,nil,unit,now,amount,crit,school) then return true end
@@ -2126,6 +2401,16 @@ function Tracker:Impact(plate,unit,enemy,kind,amount,crit,school)
     local slack,offset=tickWindow(self,dot,now)
     local deadline=partial and dot.shortEnd+.04 or dot.start+index*dot.period+slack+(index>0 and offset or 0)
     local wait=H.groupKey~='useSolo' and math.max(0,deadline-now) or 0
+    if H.groupKey=='useSolo' and index>=3 and dot.soloTimely and not dot.rule.direct
+        and not dot.rule.channel and not dot.stop and not dot.pair and dot.spreadContest~=index
+        and dot.matched==index-1 and dot.previousMatched==index-2 and dot.rule.school==school
+        and self.channel and self.channel.dot and self.channel.dot.plate~=plate
+        and kind=='hit' and unit==dot.token then
+        local due=dot.start+index*dot.period
+        if due-now>=.05 and due-now<=.10 and dot.soloTimely+dot.period-now>=.05 then
+            dot.hit.earlyDue,wait=due,due-now+.025001
+        end
+    end
     local key=family(dot.spell,dot.rule)
     C_Timer.After(wait,function()
         if self.plates[plate]~=list or dot.index~=index or not dot.hit then return end
